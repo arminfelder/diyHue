@@ -7,7 +7,6 @@ flask
 flask_login
 flask_restful
 flask_wtf
-jsonify
 Werkzeug
 WTForms
 pyyaml
