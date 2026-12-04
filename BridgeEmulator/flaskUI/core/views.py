@@ -14,16 +14,36 @@ import os
 import sys
 import logManager
 import subprocess
+from functools import wraps
 logging = logManager.logger.get_logger(__name__)
 bridgeConfig = configManager.bridgeConfig.yaml_config
 core = Blueprint('core',__name__)
+
+
+def is_local_request():
+    local_addresses = ("127.0.0.1", "::1", bridgeConfig["config"].get("ipaddress"))
+    return request.remote_addr in local_addresses
+
+
+def local_or_login_required(view):
+    # githubInstall.sh calls this route with curl and has no session.
+    login_protected_view = flask_login.login_required(view)
+
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        if is_local_request():
+            return view(*args, **kwargs)
+        return login_protected_view(*args, **kwargs)
+    return wrapper
+
+
 @core.route('/')
 @flask_login.login_required
 def index():
     return render_template('index.html', groups=bridgeConfig["groups"], lights=bridgeConfig["lights"])
 
 @core.route('/get-key')
-#@flask_login.login_required
+@flask_login.login_required
 def get_key():
     if len(bridgeConfig["apiUsers"]) == 0:
         # generate a new user for the web interface
@@ -33,7 +53,7 @@ def get_key():
     return list(bridgeConfig["apiUsers"])[0]
 
 @core.route('/lights')
-#@flask_login.login_required
+@flask_login.login_required
 def get_lights():
     result = {}
     for light, object in bridgeConfig["lights"].items():
@@ -41,7 +61,7 @@ def get_lights():
     return result
 
 @core.route('/sensors')
-#@flask_login.login_required
+@flask_login.login_required
 def get_sensors():
     result = {}
     for sensor, object in bridgeConfig["sensors"].items():
@@ -49,7 +69,7 @@ def get_sensors():
     return result
 
 @core.route('/light-types', methods=['GET', 'POST'])
-#@flask_login.login_required
+@flask_login.login_required
 def get_light_types():
     if request.method == 'GET':
         result = []
@@ -68,6 +88,7 @@ def get_light_types():
         return "success"
 
 @core.route('/tradfri', methods=['POST'])
+@flask_login.login_required
 def pairTradfri():
     try:
         data = request.get_json(force=True)
@@ -82,6 +103,7 @@ def pairTradfri():
         return {"result": str(e)}
 
 @core.route('/save')
+@local_or_login_required
 def save_config():
     if request.args.get('backup', type = str) == "True":
         configManager.bridgeConfig.save_config(backup=True)
@@ -117,25 +139,26 @@ def download_config():
     return send_file(path, as_attachment=True)
 
 @core.route('/download_log')
-#@flask_login.login_required
+@flask_login.login_required
 def download_log():
     path = configManager.bridgeConfig.download_log()
     return send_file(path, as_attachment=True)
 
 @core.route('/download_debug')
-#@flask_login.login_required
+@flask_login.login_required
 def download_debug():
     path = configManager.bridgeConfig.download_debug()
     return send_file(path, as_attachment=True)
 
 @core.route('/restart')
+@local_or_login_required
 def restart():
     logging.info("restart " + str(sys.executable) + " with args : " + str(sys.argv))
     os.execl(sys.executable, sys.executable, *sys.argv)
     return "restart python with args"
 
 @core.route('/info')
-#@flask_login.login_required
+@flask_login.login_required
 def info():
     response = {}
     response["sysname"] = os.uname().sysname
