@@ -181,8 +181,8 @@ class Light():
                     except Exception as e:
                         self.state["reachable"] = False
                         logging.warning(self.name + " light error, details: %s", e)
-                    return
-        if advertise:
+                    break
+        if advertise and "lights" not in state:
             v2State = v1StateToV2(state)
             self.genStreamEvent(v2State)
 
