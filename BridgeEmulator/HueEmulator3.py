@@ -12,6 +12,7 @@ from flaskUI.restful import NewUser, ShortConfig, EntireConfig, ResourceElements
 from flaskUI.v2restapi import AuthV1, ClipV2, ClipV2Resource, ClipV2ResourceId
 from flaskUI.espDevices import Switch
 from flaskUI.Credits import Credits
+from flaskUI.secret_key import load_or_create_secret_key
 from werkzeug.serving import WSGIRequestHandler
 from functions.daylightSensor import daylightSensor
 
@@ -23,7 +24,7 @@ app = Flask(__name__, template_folder='flaskUI/templates',static_url_path="/asse
 api = Api(app)
 cors = CORS(app, resources={r"*": {"origins": "*"}})
 
-app.config['SECRET_KEY'] = 'change_this_to_be_secure'
+app.config['SECRET_KEY'] = load_or_create_secret_key(configManager.bridgeConfig.configDir)
 api.app.config['RESTFUL_JSON'] = {'ensure_ascii': False}
 
 login_manager = flask_login.LoginManager()
