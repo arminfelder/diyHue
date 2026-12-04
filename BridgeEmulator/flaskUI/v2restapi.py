@@ -75,6 +75,15 @@ def getObject(element, v2uuid):
     logging.info("element not found!")
     return False
 
+def isTransientV2Change(resource, putDict):
+    # Light state changes are frequent. Do not write each one to the disk.
+    if "recall" in putDict or "action" in putDict:
+        return True
+    if resource == "grouped_light":
+        return True
+    return resource == "light" and "metadata" not in putDict
+
+
 def deactivateSmartScenesOfLight(light):
     for group in bridgeConfig["groups"].values():
         group_lights = [member() for member in group.lights]
@@ -577,6 +586,8 @@ class ClipV2Resource(Resource):
                 }]
             }, 500
 
+        configManager.bridgeConfig.save_config()
+
         # return message
         returnMessage = {"data": [{
             "rid": newObject.id_v2,
@@ -760,6 +771,9 @@ class ClipV2ResourceId(Resource):
                 "data": []
             }, 500
 
+        if not isTransientV2Change(resource, putDict):
+            configManager.bridgeConfig.save_config()
+
         response = {"errors": [], "data": [{
             "rid": resourceid,
             "rtype": resource
@@ -779,6 +793,8 @@ class ClipV2ResourceId(Resource):
                              ][object.getObjectPath()["id"]]
         else:
             del bridgeConfig[resource][resourceid]
+
+        configManager.bridgeConfig.save_config()
 
         response = {"errors": [], "data": [{
             "rid": resourceid,
