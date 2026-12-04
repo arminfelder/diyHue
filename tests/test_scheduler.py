@@ -287,12 +287,20 @@ class TestMaintenance:
         tick.run(SUNDAY)
         tick.update.githubInstall.assert_not_called()
 
-    def test_hourly_save_and_daylight(self, tick):
-        tick.run(datetime(2026, 12, 7, 9, 0, 10))
-        tick.config_manager.bridgeConfig.save_config.assert_called_once_with()
+    def test_quarter_hour_save_and_daylight(self, tick):
+        tick.run(datetime(2026, 12, 7, 9, 15, 10))
+        tick.config_manager.bridgeConfig.save_config.assert_called_once_with(backup=False)
         assert _started_targets(tick) == [tick.scheduler.daylightSensor]
+
+    def test_no_full_save_between_quarter_hours(self, tick):
+        tick.run(datetime(2026, 12, 7, 9, 7, 10))
+        tick.config_manager.bridgeConfig.save_config.assert_not_called()
+
+    def test_dirty_resources_are_saved_every_tick(self, tick):
+        tick.run(datetime(2026, 12, 7, 9, 7, 11))
+        tick.config_manager.bridgeConfig.save_dirty_if_needed.assert_called_once_with()
 
     def test_sunday_23_backup(self, tick):
         tick.run(datetime(2026, 12, 6, 23, 0, 10))
         calls = tick.config_manager.bridgeConfig.save_config.call_args_list
-        assert [c.kwargs for c in calls] == [{}, {"backup": True}]
+        assert [c.kwargs for c in calls] == [{"backup": False}, {"backup": True}]

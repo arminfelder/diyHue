@@ -9,6 +9,7 @@ Two fixture tiers:
 """
 import sys
 import types
+import unittest
 from unittest.mock import MagicMock
 import pytest
 
@@ -27,8 +28,27 @@ def _log_stub():
 def _make_api_user(key="testkey"):
     user = MagicMock()
     user.username = key
+    user.client_key = None
+    # A bare MagicMock method returns a truthy mock. That would accept every key.
+    user.matches_key = lambda candidate: candidate == key
     user.last_use_date = "2026-01-01T00:00:00"
     return user
+
+
+def _config_module(bc):
+    cfg_mod = types.ModuleType("configManager")
+    cfg_mod.bridgeConfig = bc
+    cfg_mod.configHandler = types.SimpleNamespace(Config=types.SimpleNamespace(V2_TO_V1_RESOURCE={
+        "room": "groups", "zone": "groups", "grouped_light": "groups",
+        "entertainment_configuration": "groups", "scene": "scenes",
+        "smart_scene": "smart_scene", "behavior_instance": "behavior_instance",
+        "light": "lights", "sensor": "sensors",
+    }))
+    cfg_mod.runtimeConfig = types.SimpleNamespace(arg={
+        "BIND_IP": "0.0.0.0", "HOST_IP": "127.0.0.1", "HTTP_PORT": 80, "HTTPS_PORT": 443,
+        "MAC": "aabbccddeeff", "CONFIG_PATH": "/tmp/diyhue-test", "noServeHttps": True,
+    }, newLights={})
+    return cfg_mod
 
 
 def _minimal_bridge_config(api_key="testkey"):
@@ -91,19 +111,26 @@ _EMULATOR_PREFIXES = (
 )
 
 
+def _isEmulatorModule(key):
+    return any(key == p.rstrip(".") or key.startswith(p) for p in _EMULATOR_PREFIXES)
+
+
+def _emulator_modules():
+    return {key: module for key, module in sys.modules.items() if _isEmulatorModule(key)}
+
+
 def _evict_emulator_modules():
     for key in list(sys.modules.keys()):
-        if any(key == p.rstrip(".") or key.startswith(p) for p in _EMULATOR_PREFIXES):
+        if _isEmulatorModule(key):
             del sys.modules[key]
 
 
 def _inject_stubs(bridge_cfg):
     log_mod = _log_stub()
-    cfg_mod = types.ModuleType("configManager")
     bc = MagicMock()
     bc.yaml_config = bridge_cfg
     bc.save_config = MagicMock()
-    cfg_mod.bridgeConfig = bc
+    cfg_mod = _config_module(bc)
     sys.modules["logManager"] = log_mod
     sys.modules["configManager"] = cfg_mod
     return bc
@@ -114,21 +141,24 @@ def _inject_stubs(bridge_cfg):
 # ---------------------------------------------------------------------------
 
 @pytest.fixture(autouse=True)
-def patch_globals(monkeypatch):
+def patch_globals(request, monkeypatch):
     """Inject minimal stub modules so unit tests never hit disk/network."""
+    # Upstream unittest tests install their own stubs at import time and patch the modules they hold.
+    # Module eviction here would make lazy imports load unpatched copies.
+    if isinstance(request.instance, unittest.TestCase):
+        return
     log_mod = _log_stub()
     monkeypatch.setitem(sys.modules, "logManager", log_mod)
 
-    cfg_mod = types.ModuleType("configManager")
     bc = MagicMock()
     bc.yaml_config = _minimal_bridge_config()
-    cfg_mod.bridgeConfig = bc
+    cfg_mod = _config_module(bc)
     monkeypatch.setitem(sys.modules, "configManager", cfg_mod)
 
     for key in list(sys.modules.keys()):
         if any(key.startswith(p) for p in (
             "HueObjects", "functions.", "services.mqtt", "flaskUI",
-            "configManager", "sensors.", "lights.",
+            "configManager.", "sensors.", "lights.",
         )):
             monkeypatch.delitem(sys.modules, key, raising=False)
 
@@ -161,6 +191,7 @@ def app_client(bridge_cfg):
             resp = app_client.get("/clip/v2/resource/bridge",
                                   headers={"hue-application-key": api_key})
     """
+    saved_modules = _emulator_modules()
     _evict_emulator_modules()
     _inject_stubs(bridge_cfg)
 
@@ -178,9 +209,9 @@ def app_client(bridge_cfg):
     with app.test_client() as client:
         yield client
 
-    # Restore clean stubs after test so unit tests that run after are unaffected.
+    # Restore the modules from before the test. Unittest modules hold references from their import time.
     _evict_emulator_modules()
-    _inject_stubs(_minimal_bridge_config())
+    sys.modules.update(saved_modules)
 
 
 # ---------------------------------------------------------------------------

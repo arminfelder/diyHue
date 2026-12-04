@@ -89,11 +89,18 @@ class Group():
         StreamEvent(streamMessage)
         groupChildrens = []
         groupServices = []
+        seen_child_ids = set()
         for light in self.lights:
             if light():
-                groupChildrens.append(
-                    {"rid": light().getDevice()["id"], "rtype": "device"})
+                dev_id = light().getDevice()["id"]
+                if dev_id not in seen_child_ids:
+                    seen_child_ids.add(dev_id)
+                    groupChildrens.append({"rid": dev_id, "rtype": "device"})
                 groupServices.append({"rid": light().id_v2, "rtype": "light"})
+        for dev_id in self.device_children:
+            if dev_id not in seen_child_ids:
+                seen_child_ids.add(dev_id)
+                groupChildrens.append({"rid": dev_id, "rtype": "device"})
         groupServices.append({"rid": self.id_v2, "rtype": "grouped_light"})
         streamMessage = {"creationtime": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                          "data": [{"children": groupChildrens, "id": elementId, "id_v1": "/groups/" + self.id_v1, "services": groupServices, "type": elementType}],
@@ -118,7 +125,7 @@ class Group():
             else:
                 setattr(self, key, value)
 
-        streamMessage = {"creationtime": datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        streamMessage = {"creationtime": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                          "data": [self.getV2Room() if self.type == "Room" else self.getV2Zone()],
                          "id": str(uuid.uuid4()),
                          "type": "update"
@@ -134,7 +141,7 @@ class Group():
             all_on = False
         for light in self.lights:
             if light():
-                if light().state["on"]:
+                if "on" in light().state and light().state["on"]:
                     any_on = True
                     if "bri" in light().state:
                         bri = bri + light().state["bri"]
@@ -262,12 +269,6 @@ class Group():
             "archetype": self.icon_class.replace(" ", "_").replace("'", "").lower(),
             "name": self.name
         }
-        for light in self.lights:
-            if light():
-                result["services"].append({
-                    "rid": light().id_v2,
-                    "rtype": "light"
-                })
 
         result["services"].append({
             "rid": self.id_v2,

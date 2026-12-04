@@ -33,6 +33,7 @@ class FakeLight:
 
 class FakeGroup:
     def __init__(self, lights):
+        self.id_v1 = "1"
         self.lights = [weakref.ref(l) for l in lights]
         self.action = {"on": False, "bri": 100, "hue": 0, "sat": 254,
                        "xy": [0.0, 0.0], "ct": 153, "colormode": "xy"}

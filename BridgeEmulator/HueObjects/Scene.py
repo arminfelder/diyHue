@@ -208,6 +208,8 @@ class Scene():
                 if light():
                     lights.append(light)
         for light in lights:
+            if "on" not in light().state:
+                continue
             state = {}
             state["on"] = light().state["on"]
             if "colormode" in light().state:
