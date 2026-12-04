@@ -1,12 +1,14 @@
 from flask import render_template, request, Blueprint, redirect, url_for, make_response, send_file
-from werkzeug.security import generate_password_hash,check_password_hash
+from werkzeug.security import check_password_hash
+from functools import wraps
 from flaskUI.core.forms import LoginForm
 import flask_login
 import uuid
 import json
+from copy import deepcopy
 import configManager
 from HueObjects import ApiUser
-from flaskUI.core import User
+from flaskUI.core import User, isLocalRequest
 from lights.light_types import lightTypes
 from subprocess import check_output
 from pprint import pprint
@@ -14,15 +16,9 @@ import os
 import sys
 import logManager
 import subprocess
-from functools import wraps
 logging = logManager.logger.get_logger(__name__)
 bridgeConfig = configManager.bridgeConfig.yaml_config
 core = Blueprint('core',__name__)
-
-
-def is_local_request():
-    local_addresses = ("127.0.0.1", "::1", bridgeConfig["config"].get("ipaddress"))
-    return request.remote_addr in local_addresses
 
 
 def local_or_login_required(view):
@@ -31,7 +27,7 @@ def local_or_login_required(view):
 
     @wraps(view)
     def wrapper(*args, **kwargs):
-        if is_local_request():
+        if isLocalRequest():
             return view(*args, **kwargs)
         return login_protected_view(*args, **kwargs)
     return wrapper
@@ -45,12 +41,16 @@ def index():
 @core.route('/get-key')
 @flask_login.login_required
 def get_key():
-    if len(bridgeConfig["apiUsers"]) == 0:
-        # generate a new user for the web interface
-        username = str(uuid.uuid1()).replace('-', '')
-        bridgeConfig["apiUsers"][username] = ApiUser.ApiUser(username, 'WebUi', None)
-        configManager.bridgeConfig.save_config()
-    return list(bridgeConfig["apiUsers"])[0]
+    # The web interface uses its own user: only that user may change every
+    # config key (see restful.fullConfigAccess), apps get the Hue allowlist.
+    for username, user in bridgeConfig["apiUsers"].items():
+        if user.name == 'WebUi':
+            return username
+    # generate a new user for the web interface
+    username = str(uuid.uuid1()).replace('-', '')
+    bridgeConfig["apiUsers"][username] = ApiUser.ApiUser(username, 'WebUi', None)
+    configManager.bridgeConfig.mark_dirty("config")
+    return username
 
 @core.route('/lights')
 @flask_login.login_required
@@ -81,8 +81,8 @@ def get_light_types():
         lightId = list(data)[0]
         modelId = data[lightId]
         bridgeConfig["lights"][lightId].modelid = modelId
-        bridgeConfig["lights"][lightId].state = lightTypes[modelId]["state"]
-        bridgeConfig["lights"][lightId].config = lightTypes[modelId]["config"]
+        bridgeConfig["lights"][lightId].state = deepcopy(lightTypes[modelId]["state"])
+        bridgeConfig["lights"][lightId].config = deepcopy(lightTypes[modelId]["config"])
         if modelId in ["LCX002", "915005987201", "LCX004", "LCX006"]:
             bridgeConfig["lights"][lightId].protocol_cfg["points_capable"] = 5
         return "success"
@@ -183,7 +183,7 @@ def login():
         flask_login.login_user(user)
         return redirect(url_for('core.index'))
 
-    logging.info("Hashed pass: " + generate_password_hash(form.password.data))
+    logging.info("Bad login for " + str(email))
 
     return 'Bad login\n'
 

@@ -90,14 +90,15 @@ class TestMotionSensor:
         env.mqtt.on_message(None, None, _msg("zigbee2mqtt/hall",
                                              {"occupancy": True, "illuminance_lux": 1000, "temperature": 21.5}))
         assert motion.state["presence"] is True
-        assert light.state["lightlevel"] == 30000
+        assert light.state["lightlevel"] == 30001  # 10000 * log10(lux) + 1
         assert light.state["dark"] is False
         assert light.state["daylight"] is True
         assert "dark" in light.dxState
         assert temp.state["temperature"] == 2150
         assert "presence" in motion.dxState
         env.rules.assert_called_once()
-        env.behavior.assert_not_called()
+        # Motion is an event: Hue-app motion automations (ZLLPresence behavior instances) must run.
+        env.behavior.assert_called_once_with(motion)
         assert env.state_updates == ["zigbee2mqtt/hall"]
 
     def test_zero_lux_is_dark(self, env):
@@ -244,7 +245,7 @@ class TestBridgeDevices:
             {"model_id": "unknown", "friendly_name": "x"},
             {"friendly_name": "no model"},
         ]))
-        assert added == [("hall", "mqtt", {"modelid": MOTION_MODEL, "lightSensor": "on", "friendly_name": "hall"})]
+        assert added == [("hall", "mqtt", {"modelid": MOTION_MODEL, "lightSensor": "on", "friendly_name": "hall"}, MOTION_MODEL)]
 
     def test_known_device_is_not_added_again(self, env, monkeypatch):
         added = []

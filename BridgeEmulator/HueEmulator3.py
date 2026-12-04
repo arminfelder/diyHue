@@ -3,11 +3,15 @@ from flask import Flask
 from flask_cors import CORS
 from flask_restful import Api
 from threading import Thread
+import signal
+import sys
+import os
 import ssl
 import configManager
 import logManager
 import flask_login
 from flaskUI.core import User #dummy import for flaks_login module
+from werkzeug.security import check_password_hash
 from flaskUI.restful import NewUser, ShortConfig, EntireConfig, ResourceElements, Element, ElementParam, ElementParamId
 from flaskUI.v2restapi import AuthV1, ClipV2, ClipV2Resource, ClipV2ResourceId
 from flaskUI.espDevices import Switch
@@ -22,7 +26,8 @@ _ = logManager.logger.get_logger("werkzeug")
 WSGIRequestHandler.protocol_version = "HTTP/1.1"
 app = Flask(__name__, template_folder='flaskUI/templates',static_url_path="/assets", static_folder='flaskUI/assets')
 api = Api(app)
-cors = CORS(app, resources={r"*": {"origins": "*"}})
+# CORS only for the Hue APIs, not for the web interface (API key, logs, restart ...)
+cors = CORS(app, resources={r"/api/*": {"origins": "*"}, r"/clip/*": {"origins": "*"}})
 
 app.config['SECRET_KEY'] = load_or_create_secret_key(configManager.bridgeConfig.configDir)
 api.app.config['RESTFUL_JSON'] = {'ensure_ascii': False}
@@ -45,17 +50,16 @@ def user_loader(email):
 @login_manager.request_loader
 def request_loader(request):
     email = request.form.get('email')
-    if email not in bridgeConfig["config"]["users"]:
+    password = request.form.get('password')
+    if email not in bridgeConfig["config"]["users"] or not password:
+        return
+
+    # the config stores only the password hash
+    if not check_password_hash(bridgeConfig["config"]["users"][email]["password"], password):
         return
 
     user = User()
     user.id = email
-
-    # DO NOT ever store passwords in plaintext and always compare password
-    # hashes using constant-time comparison!
-    print(email)
-    user.is_authenticated = request.form['password'] == bridgeConfig["config"]["users"][email]["password"]
-
     return user
 
 ### Licence/credits
@@ -101,7 +105,7 @@ def runHttp(BIND_IP, HOST_HTTP_PORT):
     app.run(host=BIND_IP, port=HOST_HTTP_PORT)
 
 def main():
-    from services import mqtt, deconz, ssdp, mdns, scheduler, remoteApi, remoteDiscover, entertainment, stateFetch, eventStreamer, homeAssistantWS, updateManager
+    from services import mqtt, deconz, ssdp, mdns, scheduler, remoteApi, remoteDiscover, entertainment, stateFetch, homeAssistantWS, updateManager
     ### variables initialization
     BIND_IP = configManager.runtimeConfig.arg["BIND_IP"]
     HOST_IP = configManager.runtimeConfig.arg["HOST_IP"]
@@ -112,6 +116,35 @@ def main():
     DISABLE_HTTPS = configManager.runtimeConfig.arg["noServeHttps"]
     updateManager.startupCheck()
 
+    def shutdown(signum, frame):
+        logging.info("Received signal %s, saving config and shutting down", signum)
+        for group in bridgeConfig["groups"].values():
+            if hasattr(group, 'stream') and group.stream.get("active"):
+                h = group.stream.get("_hue")
+                if h:
+                    try:
+                        h.disconnect()
+                    except Exception:
+                        pass
+                proc = group.stream.get("_proc")
+                if proc:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                group.stream["active"] = False
+        # Full save — catches everything including undirtied background mutations.
+        # blocking=True ensures we wait if restore/reset is in progress.
+        try:
+            configManager.bridgeConfig.save_config(backup=False, blocking=True)
+            configManager.bridgeConfig.save_config(backup=True, blocking=True)
+        except Exception as e:
+            logging.error(f"Shutdown save failed: {e}")
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+
     Thread(target=daylightSensor, args=[bridgeConfig["config"]["timezone"], bridgeConfig["sensors"]["1"]]).start()
     ### start services
     if bridgeConfig["config"]["deconz"]["enabled"]:
@@ -120,15 +153,14 @@ def main():
         Thread(target=mqtt.mqttServer).start()
     if bridgeConfig["config"]["homeassistant"]["enabled"]:
         homeAssistantWS.create_ws_client(bridgeConfig)
-    if not ("discovery" in bridgeConfig["config"] and bridgeConfig["config"]["discovery"] == False):
-        Thread(target=remoteDiscover.runRemoteDiscover, args=[bridgeConfig["config"]]).start()
-    Thread(target=remoteApi.runRemoteApi, args=[BIND_IP, bridgeConfig["config"]]).start()
+    # the service follows config["discovery"], which can change at runtime
+    Thread(target=remoteDiscover.runRemoteDiscover, args=[bridgeConfig["config"]]).start()
+    Thread(target=remoteApi.runRemoteApi, args=[BIND_IP, bridgeConfig["config"], HOST_HTTP_PORT]).start()
     Thread(target=stateFetch.syncWithLights, args=[False]).start()
     Thread(target=ssdp.ssdpSearch, args=[HOST_IP, HOST_HTTP_PORT, mac]).start()
     Thread(target=ssdp.ssdpBroadcast, args=[HOST_IP, HOST_HTTP_PORT, mac]).start()
     Thread(target=mdns.mdnsListener, args=[HOST_IP, HOST_HTTP_PORT, "BSB002", bridgeConfig["config"]["bridgeid"]]).start()
     Thread(target=scheduler.runScheduler).start()
-    Thread(target=eventStreamer.messageBroker).start()
     if not DISABLE_HTTPS:
         Thread(target=runHttps, args=[BIND_IP, HOST_HTTPS_PORT, CONFIG_PATH]).start()
     runHttp(BIND_IP, HOST_HTTP_PORT)

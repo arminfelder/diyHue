@@ -1,12 +1,46 @@
 import uuid
 import logManager
 import random
+import queue
+import threading
+from collections import deque
 
 logging = logManager.logger.get_logger(__name__)
 
-eventstream = []
+# Event stream fan-out: every connected /eventstream client gets its own queue
+# (subscribeEvents) and StreamEvent puts each event into all of them, so no
+# client misses an event or gets one twice and nothing has to poll.
+# SimpleQueue instead of Queue: StreamEvent is also called from __del__, which
+# garbage collection can run in the middle of another put, and only SimpleQueue
+# is reentrant there. The bound is kept by dropping the oldest event.
+EVENT_QUEUE_SIZE = 1000
+_subscribers = ()  # replaced, never mutated: StreamEvent iterates without a lock
+_subscribersLock = threading.Lock()
+
+# Bounded history of the latest events (tests, diagnostics); not used for delivery.
+eventstream = deque(maxlen=200)
+
 def StreamEvent(message):
     eventstream.append(message)
+    for events in _subscribers:
+        while events.qsize() >= EVENT_QUEUE_SIZE:  # slow client: drop the oldest, never block
+            try:
+                events.get_nowait()
+            except queue.Empty:
+                break
+        events.put(message)
+
+def subscribeEvents():
+    global _subscribers
+    events = queue.SimpleQueue()
+    with _subscribersLock:
+        _subscribers = _subscribers + (events,)
+    return events
+
+def unsubscribeEvents(events):
+    global _subscribers
+    with _subscribersLock:
+        _subscribers = tuple(q for q in _subscribers if q is not events)
 
 def v1StateToV2(v1State):
     v2State = {}
@@ -36,6 +70,9 @@ def v2StateToV1(v2State):
                              ["x"], v2State["color"]["xy"]["y"]]
     if "gradient" in v2State:
         v1State["gradient"] = v2State["gradient"]
+    if "dynamics" in v2State and "duration" in v2State["dynamics"]:
+        # v2 gives the transition in milliseconds, v1 in steps of 100 ms.
+        v1State["transitiontime"] = round(v2State["dynamics"]["duration"] / 100)
     if "transitiontime" in v2State:  # to be replaced once api will be public
         v1State["transitiontime"] = v2State["transitiontime"]
     return v1State
@@ -61,6 +98,16 @@ def clampV1State(state):
     return state
 
 
+_bridgeEntertainmentIds = {}
+def bridgeEntertainmentId(bridgeid):
+    """Id of the bridge's own entertainment service, the stream proxy of every
+    entertainment configuration. Cached because getV2Api of an entertainment
+    configuration runs on every entertainment frame."""
+    rid = _bridgeEntertainmentIds.get(bridgeid)
+    if rid is None:
+        rid = _bridgeEntertainmentIds[bridgeid] = str(uuid.uuid5(uuid.NAMESPACE_URL, bridgeid + 'entertainment'))
+    return rid
+
 def generate_unique_id():
     rand_bytes = [random.randrange(0, 256) for _ in range(3)]
     return "00:17:88:01:00:%02x:%02x:%02x-0b" % (rand_bytes[0], rand_bytes[1], rand_bytes[2])
@@ -79,6 +126,11 @@ def setGroupAction(group, state, scene=None):
         state = incProcess(group.action, state)
         for light in group.lights:
             if light():
+                # Group 0 means "all lights". Sockets report as Hue on/off
+                # plug-in units (model ids LOM001/LOM004/...); switching them
+                # with the lights would cut power to whatever is plugged in.
+                if group.id_v1 == "0" and (light().config.get("archetype") == "plug" or str(light().modelid).startswith("LOM")):
+                    continue
                 lightsState[light().id_v1] = state
         if "xy" in state:
             group.action["colormode"] = "xy"
