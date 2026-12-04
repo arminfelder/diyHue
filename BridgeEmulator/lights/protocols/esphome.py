@@ -28,11 +28,11 @@ def getLightType(light, data):
         elif ("hue" in data) or ("sat" in data):
             request_data = request_data + "/light/color_led"
         else:
-            if light["state"]["colormode"] == "xy":
+            if light.state["colormode"] == "xy":
                 request_data = request_data + "/light/color_led"
-            elif light["state"]["colormode"] == "ct":
+            elif light.state["colormode"] == "ct":
                 request_data = request_data + "/light/white_led"
-            elif light["state"]["colormode"] == "hs":
+            elif light.state["colormode"] == "hs":
                 request_data = request_data + "/light/color_led"
     elif light.protocol_cfg["esphome_model"] == "ESPHome-CT":
         request_data = request_data + "/light/white_led"
@@ -49,6 +49,7 @@ def discover(detectedLights, device_ips):
     logging.debug("ESPHome: <discover> invoked!")
 
     for ip in device_ips:
+        found = False
         try:
             logging.debug ( "ESPHome: probing ip " + ip)
             response = requests.get ("http://" + ip + "/text_sensor/light_id", timeout=3)
@@ -72,26 +73,39 @@ def discover(detectedLights, device_ips):
                     logging.debug("ESPHome: " + device_name + " is a RGBW ESPHome device")
                     properties = {"rgb": True, "ct": True, "ip": ip, "name": device_name,  "mac": mac, "ct_boost": ct_boost, "rgb_boost": rgb_boost, "esphome_model": "ESPHome-RGBW"}
                     modelid = "LCT015"
-                elif (white_response.status_code == 200):
-                    logging.debug("ESPHome: " + device_name + " is a CT ESPHome device")
-                    properties = {"rgb": False, "ct": True, "ip": ip, "name": device_name, "mac": mac, "ct_boost": ct_boost, "rgb_boost": rgb_boost, "esphome_model": "ESPHome-CT"}
-                    modelid = "LTW001"
-                elif (color_response.status_code == 200):
-                    logging.debug("ESPHome: " + device_name + " is a RGB ESPHome device")
-                    properties = {"rgb": True, "ct": False, "ip": ip, "name": device_name, "mac": mac, "ct_boost": ct_boost, "rgb_boost": rgb_boost, "esphome_model": "ESPHome-RGB"}
-                    modelid = "LCT015"
-                elif (dim_response.status_code == 200):
+                    detectedLights.append({"protocol": "esphome", "name": device_name+".RGBW", "modelid": modelid, "protocol_cfg": properties})
+                    found = True
+                else:
+                    if (white_response.status_code == 200):
+                        logging.debug("ESPHome: " + device_name + " is a CT ESPHome device")
+                        properties = {"rgb": False, "ct": True, "ip": ip, "name": device_name, "mac": mac, "ct_boost": ct_boost, "rgb_boost": rgb_boost, "esphome_model": "ESPHome-CT"}
+                        modelid = "LTW001"
+                        detectedLights.append({"protocol": "esphome", "name": device_name+".CT", "modelid": modelid, "protocol_cfg": properties})
+                        found = True
+                    elif (color_response.status_code == 200):
+                        logging.debug("ESPHome: " + device_name + " is a RGB ESPHome device")
+                        properties = {"rgb": True, "ct": False, "ip": ip, "name": device_name, "mac": mac, "ct_boost": ct_boost, "rgb_boost": rgb_boost, "esphome_model": "ESPHome-RGB"}
+                        modelid = "LCT015"
+                        detectedLights.append({"protocol": "esphome", "name": device_name+".RGB", "modelid": modelid, "protocol_cfg": properties})
+                        found = True
+                if (dim_response.status_code == 200):
                     logging.debug("ESPHome: " + device_name + " is a Dimmable ESPHome device")
                     properties = {"rgb": False, "ct": False, "ip": ip, "name": device_name,  "mac": mac, "ct_boost": ct_boost, "rgb_boost": rgb_boost, "esphome_model": "ESPHome-Dimmable"}
                     modelid = "LWB010"
-                elif (toggle_response.status_code == 200):
+                    detectedLights.append({"protocol": "esphome", "name": device_name+".Dimmable", "modelid": modelid, "protocol_cfg": properties})
+                    found = True
+                if (toggle_response.status_code == 200):
                     logging.debug("ESPHome: " + device_name + " is a Toggle ESPHome device")
                     properties = {"rgb": False, "ct": False, "ip": ip, "name": device_name, "id": mac, "mac": mac, "ct_boost": ct_boost, "rgb_boost": rgb_boost, "esphome_model": "ESPHome-Toggle"}
                     modelid = "LOM001"
-                else:
-                    logging.debug("ESPHome: ip " + ip + " is unknown device")
-                    raise
-                detectedLights.append({"protocol": "esphome", "name": device_name, "modelid": modelid, "protocol_cfg": properties})
+                    detectedLights.append({"protocol": "esphome", "name": device_name+".Toggle", "modelid": modelid, "protocol_cfg": properties})
+                    found = True
+
+                if not found:
+                    logging.info("ESPHome: ip " + ip + " lights not found")
+
+            else:
+                logging.info("ESPHome: ip " + ip + " is not an esphome_diyhue_light")
 
         except Exception as e:
             logging.debug("ESPHome: ip " + ip + " is unknown device, " + str(e))
@@ -177,6 +191,16 @@ def set_light(light, data, rgb = None):
 
 
 
+def hue_brightness(light, device, boost_key):
+    """Brightness reported by ESPHome, back in Hue's 1-254 range.
+
+    set_light adds ct_boost/rgb_boost before sending, so take it off again,
+    and ESPHome's 0-255 can otherwise come back as 255.
+    """
+    boost = int(light.protocol_cfg.get(boost_key, 0))
+    return max(1, min(254, int(device['brightness']) - boost))
+
+
 def get_light_state(light):
     logging.debug("ESPHome: <get_light_state> invoked!")
     state = {}
@@ -190,12 +214,12 @@ def get_light_state(light):
         elif white_device['state'] == 'ON':
             state['on'] = True
             state['ct'] = int(white_device['color_temp'])
-            state['bri'] = int(white_device['brightness'])
+            state['bri'] = hue_brightness(light, white_device, "ct_boost")
             state['colormode'] = "ct"
         elif color_device['state'] == 'ON':
             state['on'] = True
             state['xy'] = convert_rgb_xy(int(color_device['color']['r']), int(color_device['color']['g']), int(color_device['color']['b']))
-            state['bri'] = int(color_device['brightness'])
+            state['bri'] = hue_brightness(light, color_device, "rgb_boost")
             state['colormode'] = "xy"
 
     elif light.protocol_cfg["esphome_model"] == "ESPHome-CT":
@@ -206,7 +230,7 @@ def get_light_state(light):
         elif white_device['state'] == 'ON':
             state['on'] = True
             state['ct'] = int(white_device['color_temp'])
-            state['bri'] = int(white_device['brightness'])
+            state['bri'] = hue_brightness(light, white_device, "ct_boost")
             state['colormode'] = "ct"
 
     elif light.protocol_cfg["esphome_model"] == "ESPHome-RGB":
@@ -217,7 +241,7 @@ def get_light_state(light):
         elif color_device['state'] == 'ON':
             state['on'] = True
             state['xy'] = convert_rgb_xy(int(color_device['color']['r']), int(color_device['color']['g']), int(color_device['color']['b']))
-            state['bri'] = int(color_device['brightness'])
+            state['bri'] = hue_brightness(light, color_device, "rgb_boost")
             state['colormode'] = "xy"
 
     elif light.protocol_cfg["esphome_model"] == "ESPHome-Dimmable":
@@ -227,7 +251,7 @@ def get_light_state(light):
             state['on'] = False
         elif dimmable_device['state'] == 'ON':
             state['on'] = True
-            state['bri'] = int(dimmable_device['brightness'])
+            state['bri'] = hue_brightness(light, dimmable_device, "ct_boost")
 
     elif light.protocol_cfg["esphome_model"] == "ESPHome-Toggle":
         toggle_response = requests.get ("http://" + light.protocol_cfg["ip"] + "/light/toggle_led", timeout=3)

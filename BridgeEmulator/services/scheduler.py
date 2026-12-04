@@ -72,6 +72,7 @@ def _runTimer(name, obj, schedule_time, delay):
     logging.info("execute timmer: " + name + " withe delay " + str(delay))
     _sendCommand(obj, delay)
     obj.status = "disabled"
+    configManager.bridgeConfig.mark_dirty("schedules")
 
 
 def _runRecurringTimer(name, obj, schedule_time, delay):
@@ -79,21 +80,23 @@ def _runRecurringTimer(name, obj, schedule_time, delay):
         return
     logging.info("execute timmer: " + name + " withe delay " + str(delay))
     obj.starttime = _utcNowNaive().replace(microsecond=0).isoformat()
+    configManager.bridgeConfig.mark_dirty("schedules")
     _sendCommand(obj, delay)
 
 
 def _runAbsolute(name, obj, schedule_time, delay):
+    """Return True when the schedule ran and must be deleted."""
     if schedule_time != datetime.now().strftime("%Y-%m-%dT%H:%M:%S"):
-        return
+        return False
     logging.info("execute schedule: " + name + " withe delay " + str(delay))
     _sendCommand(obj, delay)
-    if obj.autodelete:
-        del obj  # This does not remove the schedule from bridgeConfig.
+    return bool(obj.autodelete)
 
 
 def _runSchedule(name, obj):
+    """Return True when the schedule must be deleted."""
     if obj.status != "enabled":
-        return
+        return False
     schedule_time, delay = _splitRandomDelay(obj.localtime)
     if schedule_time.startswith("W"):
         _runWeekly(name, obj, schedule_time, delay)
@@ -102,7 +105,8 @@ def _runSchedule(name, obj):
     elif schedule_time.startswith("R/PT"):
         _runRecurringTimer(name, obj, schedule_time, delay)
     else:
-        _runAbsolute(name, obj, schedule_time, delay)
+        return _runAbsolute(name, obj, schedule_time, delay)
+    return False
 
 
 def _durationDelta(duration):
@@ -232,6 +236,7 @@ def _runSmartScene(obj):
     if obj.active_timeslot == active_timeslot:
         return
     obj.active_timeslot = active_timeslot
+    configManager.bridgeConfig.mark_dirty("smart_scene")
     if obj.state == "active":
         recallTimeslotScene(obj)
 
@@ -248,23 +253,46 @@ def _checkForUpdates():
         updateManager.githubInstall()
 
 
-def _hourlyMaintenance():
-    """Run at minute 00, second 10 of each hour. Save the configuration and refresh the daylight sensor."""
-    now = datetime.now()
-    if now.strftime("%M:%S") != "00:10":
+def _periodicSave(now):
+    """Every 15 minutes: full save and daylight sensor refresh. The full save catches changes without a dirty mark."""
+    if now.strftime("%M") not in ["00", "15", "30", "45"] or now.strftime("%S") != "10":
         return
-    configManager.bridgeConfig.save_config()
+    try:
+        configManager.bridgeConfig.save_config(backup=False)
+    except Exception as e:
+        logging.error(f"Periodic full save failed: {e}")
     Thread(target=daylightSensor, args=[bridgeConfig["config"]["timezone"], bridgeConfig["sensors"]["1"]]).start()
-    if now.strftime("%H") == "23" and now.strftime("%A") == "Sunday":
+
+
+def _weeklyBackup(now):
+    if now.strftime("%H:%M:%S") != "23:00:10" or now.strftime("%A") != "Sunday":
+        return
+    try:
         configManager.bridgeConfig.save_config(backup=True)
+    except Exception as e:
+        logging.error(f"Weekly backup failed: {e}")
+
+
+def _maintenance():
+    configManager.bridgeConfig.save_dirty_if_needed()
+    now = datetime.now()
+    _periodicSave(now)
+    _weeklyBackup(now)
 
 
 def _runSchedules():
+    expired = []
     for name, obj in bridgeConfig["schedules"].items():
         try:
-            _runSchedule(name, obj)
+            if _runSchedule(name, obj):
+                expired.append(name)
         except Exception as e:
             logging.info("Exception while processing the schedule " + name + " | " + str(e))
+    # Delete after the loop. The dict must not change during iteration.
+    for name in expired:
+        logging.info("autodelete schedule: " + name)
+        del bridgeConfig["schedules"][name]
+        configManager.bridgeConfig.mark_dirty("schedules")
 
 
 def _runBehaviorInstances():
@@ -289,5 +317,5 @@ def runScheduler():
         _runBehaviorInstances()
         _runSmartScenes()
         _checkForUpdates()
-        _hourlyMaintenance()
+        _maintenance()
         sleep(1)

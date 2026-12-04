@@ -11,7 +11,7 @@ from threading import Thread
 from time import sleep
 from functions.core import nextFreeId
 from sensors.discover import addHueMotionSensor
-from sensors.sensor_types import sensorTypes, MODEL_ALIASES
+from sensors.sensor_types import sensorTypes, MODEL_ALIASES, MOTION_SENSOR_MODELS
 from lights.discover import addNewLight
 from functions.rules import rulesProcessor
 from functions.behavior_instance import checkBehaviorInstances
@@ -28,8 +28,21 @@ discoveryPrefix = "homeassistant"
 latestStates = {}
 discoveredDevices = {}
 
+# Zigbee2MQTT publishes its device list, its log and its state topics under its
+# own base topic (Zigbee2MQTT: "base_topic", default "zigbee2mqtt"). A bridge
+# that talks to an installation with a different base topic would never see
+# the device list, so the base topic is configurable via mqtt.baseTopic.
+DEFAULT_Z2M_BASE_TOPIC = "zigbee2mqtt"
 
-motionSensors = ["TRADFRI motion sensor", "lumi.sensor_motion.aq2", "lumi.sensor_motion", "lumi.motion.ac02", "SML001"]
+
+def getBaseTopic():
+    """Return the Zigbee2MQTT base topic (config mqtt.baseTopic, default "zigbee2mqtt")."""
+    mqtt_config = (bridgeConfig.get("config") or {}).get("mqtt") or {}
+    topic = str(mqtt_config.get("baseTopic") or DEFAULT_Z2M_BASE_TOPIC).strip("/")
+    return topic or DEFAULT_Z2M_BASE_TOPIC
+
+
+motionSensors = ["TRADFRI motion sensor", "lumi.sensor_motion.aq2", "lumi.sensor_motion", "lumi.motion.ac02", "SML001", "SML002", "SML003"]
 standardSensors = {
     "TRADFRI remote control": {
         "dataConversion": {
@@ -116,7 +129,7 @@ standardSensors = {
             "quadruple": {"buttonevent": 1004},
             "hold": {"buttonevent": 2001},
             "release": {"buttonevent": 2002},
-            "release": {"many": 2003},
+            "many": {"buttonevent": 2003},
         }
     },
     "Remote Control N2": {
@@ -128,7 +141,7 @@ standardSensors = {
             "brightness_stop": {"buttonevent": 1003},
             "brightness_move_down": {"buttonevent": 2002},
             "arrow_left_click": {"buttonevent": 3002},
-            "arrow_right_click": {"many": 4002},
+            "arrow_right_click": {"buttonevent": 4002},
         }
     },
     "RDM002": {
@@ -161,6 +174,7 @@ standardSensors = {
             "dial_rotate_right_fast": {"rotaryevent": 2},
             "brightness_step_up": {"rotaryevent": 1},
             "brightness_step_down": {"rotaryevent": 1},
+            "rotaryevent": {},
             "expectedrotation":90,
             "expectedeventduration":400
         }
@@ -189,11 +203,36 @@ standardSensors = {
 
 # WXKG01LM MiJia wireless switch https://www.zigbee2mqtt.io/devices/WXKG01LM.html
 
-# Register the same model aliases used in sensor_types so MQTT auto-discovery
-# resolves action mappings by any alternative model id (single source of truth).
+# Hue Secure contact sensor: Zigbee2MQTT sends `contact` (true = magnet in
+# place, i.e. closed), Hue's CLIPOpenClose sensor reports `open`.
+standardSensors["SOC001"] = {
+    "dataConversion": {
+        "rootKey": "contact",
+        True: {"open": False},
+        False: {"open": True},
+    }
+}
+
+# Register the same model aliases used in sensorTypes so that MQTT auto-discovery
+# can look up MQTT action mappings by the same alternative model IDs.
 for _alias, _canonical in MODEL_ALIASES.items():
     if _canonical in standardSensors:
         standardSensors[_alias] = standardSensors[_canonical]
+
+
+def lux_to_lightlevel(lux):
+    """Hue's light level, 10000 * log10(lux) + 1, kept within 0..65535.
+
+    Under 1 lux the logarithm is negative, which is not a valid light level.
+    """
+    if lux <= 0:
+        return 0
+    return max(0, min(65535, round(10000 * math.log10(lux) + 1)))
+
+
+def celsius_to_hue(temperature):
+    """Hue reports temperature in hundredths of a degree Celsius."""
+    return round(temperature * 100)
 
 
 def getClient():
@@ -229,12 +268,12 @@ def getObject(friendly_name):
             for key, device in bridgeConfig[resource].items():
                 if device.protocol == "mqtt":
                     if "friendly_name" in device.protocol_cfg and device.protocol_cfg["friendly_name"] == friendly_name:
-                        if device.modelid == "SML001" and device.type != "ZLLPresence":
+                        if device.modelid in MOTION_SENSOR_MODELS and device.type != "ZLLPresence":
                             continue
                         devices_ids[friendly_name] = weakref.ref(device)
                         logging.debug("Cache Miss " + friendly_name)
                         return device
-                    elif "state_topic" in device.protocol_cfg and device.protocol_cfg["state_topic"] == "zigbee2mqtt/" + friendly_name:
+                    elif "state_topic" in device.protocol_cfg and device.protocol_cfg["state_topic"] == getBaseTopic() + "/" + friendly_name:
                         devices_ids[friendly_name] = weakref.ref(device)
                         logging.debug("Cache Miss " + friendly_name)
                         return device
@@ -320,11 +359,15 @@ def renameAndDedupSensors(sensors, friendly_name):
                        if s.protocol_cfg.get("friendly_name") == friendly_name), group[0])
         for sensor in group:
             if sensor is not keeper:
+                devices_ids.pop(sensor.name, None)
+                devices_ids.pop(sensor.protocol_cfg.get("friendly_name"), None)
                 for sid, obj in list(bridgeConfig["sensors"].items()):
                     if obj is sensor:
                         del bridgeConfig["sensors"][sid]
+        devices_ids.pop(keeper.name, None)
         keeper.name = friendly_name
         keeper.protocol_cfg["friendly_name"] = friendly_name
+        devices_ids[friendly_name] = weakref.ref(keeper)
 
 
 LONG_PRESS_EVENTS = (1001, 2001, 3001, 4001, 5001)
@@ -339,6 +382,10 @@ def _isSupportedSensor(key):
 
 
 def _addStandardSensors(key):
+    if key["model_id"] not in sensorTypes:
+        # Skip a button mapping without a sensor type. A KeyError would stop discovery of all later devices.
+        logging.warning("MQTT: no sensor type defined for model " + key["model_id"] + ", skipping " + key["friendly_name"])
+        return
     switchId = None
     for sensor_type in sensorTypes[key["model_id"]].keys():
         new_sensor_id = nextFreeId(bridgeConfig, "sensors")
@@ -370,7 +417,7 @@ def _registerSensor(key):
     else:
         ### TRADFRI Motion Sensor, Xiaomi motion sensor, etc
         logging.info("MQTT: add new motion sensor " + key["model_id"])
-        addHueMotionSensor(key["friendly_name"], "mqtt", {"modelid": key["model_id"], "lightSensor": "on", "friendly_name": key["friendly_name"]})
+        addHueMotionSensor(key["friendly_name"], "mqtt", {"modelid": key["model_id"], "lightSensor": "on", "friendly_name": key["friendly_name"]}, key["model_id"])
 
 
 def _onBridgeDevices(devices):
@@ -393,8 +440,7 @@ def _onBridgeLog(client, data):
 
 def _lightLevel(data, lightSensor):
     if "illuminance_lux" in data:
-        lux = data["illuminance_lux"]
-        hue_lightlevel = int(10000 * math.log10(lux)) if lux != 0 else 0
+        hue_lightlevel = lux_to_lightlevel(data["illuminance_lux"])
         return {"dark": hue_lightlevel <= lightSensor.config["tholddark"], "lightlevel": hue_lightlevel}
     if lightSensor.protocol_cfg["lightSensor"] == "on":
         dark = not bridgeConfig["sensors"]["1"].state["daylight"]
@@ -409,7 +455,7 @@ def _updateMotionCompanions(device, data, current_time):
     lightSensor = findLightSensor(device)
     if "temperature" in data:
         tempSensor = findTempSensor(device)
-        tempSensor.state = {"temperature": int(data["temperature"] * 100), "lastupdated": _utcStamp()}
+        tempSensor.state = {"temperature": celsius_to_hue(data["temperature"]), "lastupdated": _utcStamp()}
     lightPayload.update(_lightLevel(data, lightSensor))
     lightPayload["daylight"] = not lightPayload["dark"]
     if lightPayload["dark"] != lightSensor.state["dark"]:
@@ -474,11 +520,10 @@ def _applySensorPayload(device, convertedPayload, current_time):
     buttonevent = convertedPayload.get("buttonevent")
     if buttonevent in LONG_PRESS_EVENTS and not _z2mSendsHold(device):
         Thread(target=longPressButton, args=[device, buttonevent]).start()
-    rulesProcessor(device, current_time)
-    # Only run automations on a real input event, not on battery/
-    # OTA-status messages — otherwise the stale buttonevent still in
-    # state would re-fire the last button's scene on every message.
-    if "buttonevent" in convertedPayload or "rotaryevent" in convertedPayload:
+    # A message with only "lastupdated" (battery, link quality, OTA) is not an event.
+    # The stale buttonevent in device.state would otherwise fire the last press again (#1187).
+    if len(convertedPayload) > 1:
+        rulesProcessor(device, current_time)
         checkBehaviorInstances(device)
 
 
@@ -521,6 +566,14 @@ def _onLightMessage(device, data):
         state["bri"] = data["brightness"]
         v2State.update({"dimming": {"brightness": round(state["bri"] / 2.54, 2)}})
         device.genStreamEvent(v2State)
+    # Smart plugs report measurements. The web UI shows them from the light state.
+    for measurement in ("power", "voltage", "current", "energy"):
+        if measurement in data and isinstance(data[measurement], (int, float)):
+            state[measurement] = data[measurement]
+    if "child_lock" in data:
+        # Tuya plugs report LOCK/UNLOCK. Some plugs report ON/OFF.
+        state["childlock"] = str(data["child_lock"]).upper() in ("LOCK", "ON", "TRUE")
+        state["child_lock"] = data["child_lock"]
     device.state.update(state)
     streamGroupEvent(device, v2State)
 
@@ -537,16 +590,24 @@ def _onDeviceMessage(msg, data, current_time):
     on_state_update(msg)
 
 
+def _isLightDiscovery(topic):
+    if topic.startswith(discoveryPrefix + "/light/"):
+        return True
+    # Zigbee2MQTT announces sockets as switch entities with the same command and state topics as a light.
+    # Only the main "switch" entity is a socket. child_lock, led_indication and permit_join must not become lights.
+    return topic.startswith(discoveryPrefix + "/switch/") and topic.split("/")[-2] == "switch"
+
+
 def _handleMessage(client, msg):
     current_time = datetime.now()
     logging.debug("MQTT: got state message on " + msg.topic)
     data = json.loads(msg.payload)
     logging.debug(msg.payload)
-    if msg.topic.startswith(discoveryPrefix + "/light/"):
+    if _isLightDiscovery(msg.topic):
         on_autodiscovery_light(msg)
-    elif msg.topic == "zigbee2mqtt/bridge/devices":
+    elif msg.topic == getBaseTopic() + "/bridge/devices":
         _onBridgeDevices(data)
-    elif msg.topic == "zigbee2mqtt/bridge/log":
+    elif msg.topic == getBaseTopic() + "/bridge/log":
         _onBridgeLog(client, data)
     else:
         _onDeviceMessage(msg, data, current_time)
@@ -585,10 +646,13 @@ def on_connect(client, userdata, flags, rc):
     # reconnect then subscriptions will be renewed.
     # Start autodetection on lights
     autodiscoveryTopic = discoveryPrefix + "/light/+/light/config" # + in topic is wildcard
+    baseTopic = getBaseTopic()
     client.subscribe(autodiscoveryTopic)
-    client.subscribe("zigbee2mqtt/+")
-    client.subscribe("zigbee2mqtt/bridge/devices")
-    client.subscribe("zigbee2mqtt/bridge/log")
+    # Zigbee2MQTT announces sockets (smart plugs) as HA "switch" entities.
+    client.subscribe(discoveryPrefix + "/switch/+/+/config")
+    client.subscribe(baseTopic + "/+")
+    client.subscribe(baseTopic + "/bridge/devices")
+    client.subscribe(baseTopic + "/bridge/log")
 
 def mqttServer():
 
@@ -601,6 +665,8 @@ def mqttServer():
 
     if bridgeConfig["config"]["mqtt"]['discoveryPrefix'] is not None:
         discoveryPrefix = bridgeConfig["config"]["mqtt"]['discoveryPrefix']
+    if not bridgeConfig["config"]["mqtt"].get("baseTopic"):
+        bridgeConfig["config"]["mqtt"]["baseTopic"] = DEFAULT_Z2M_BASE_TOPIC
 
     # defaults for TLS and certs
     if 'mqttCaCerts' not in bridgeConfig["config"]["mqtt"]:

@@ -69,7 +69,7 @@ def test_light_state_change_does_not_write_to_disk(app_client, save_config, ligh
 
 def test_failed_put_does_not_write_to_disk(app_client, save_config):
     resp = app_client.put("/clip/v2/resource/not_a_resource/1", json={}, headers=HEADERS)
-    assert resp.status_code == 500
+    assert resp.status_code == 404
     assert not save_config.called
 
 
