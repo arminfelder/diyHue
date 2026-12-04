@@ -33,3 +33,9 @@ tests/compliance_report.txt
 
 # Serena project data (local only)
 .serena/
+
+# Coverage
+.coverage
+.coverage.*
+htmlcov/
+.pytest_cache/
