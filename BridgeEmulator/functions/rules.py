@@ -9,6 +9,11 @@ import requests
 logging = logManager.logger.get_logger(__name__)
 bridgeConfig = configManager.bridgeConfig.yaml_config
 
+def conditionValue(url_pices):
+    target = bridgeConfig[url_pices[1]][url_pices[2]]
+    section = getattr(target, url_pices[3])
+    return section[url_pices[4]]
+
 def checkRuleConditions(rule, device, current_time, ignore_ddx=False):
     #logging.debug("Check " + rule.id_v1)
     ddx = 0
@@ -22,19 +27,19 @@ def checkRuleConditions(rule, device, current_time, ignore_ddx=False):
                 #logging.debug("device found")
             if condition["operator"] == "eq":
                 if condition["value"] == "true":
-                    if not bridgeConfig[url_pices[1]][url_pices[2]].state[url_pices[4]]:
+                    if not conditionValue(url_pices):
                         return [False, 0]
                 elif condition["value"] == "false":
-                    if bridgeConfig[url_pices[1]][url_pices[2]].state[url_pices[4]]:
+                    if conditionValue(url_pices):
                         return [False, 0]
                 else:
-                    if not int(bridgeConfig[url_pices[1]][url_pices[2]].state[url_pices[4]]) == int(condition["value"]):
+                    if not int(conditionValue(url_pices)) == int(condition["value"]):
                         return [False, 0]
             elif condition["operator"] == "gt":
-                if not int(bridgeConfig[url_pices[1]][url_pices[2]].state[url_pices[4]]) > int(condition["value"]):
+                if not int(conditionValue(url_pices)) > int(condition["value"]):
                     return [False, 0]
             elif condition["operator"] == "lt":
-                if not int(bridgeConfig[url_pices[1]][url_pices[2]].state[url_pices[4]]) < int(condition["value"]):
+                if not int(conditionValue(url_pices)) < int(condition["value"]):
                     return [False, 0]
             elif condition["operator"] == "dx":
                 if device_found == False or not bridgeConfig[url_pices[1]][url_pices[2]].dxState[url_pices[4]] == current_time:
@@ -51,7 +56,9 @@ def checkRuleConditions(rule, device, current_time, ignore_ddx=False):
                     else:
                         if not (timeStart <= now_time or now_time <= timeEnd):
                             return [False, 0]
-            elif condition["operator"] == "ddx" and ignore_ddx is False:
+            elif condition["operator"] == "ddx":
+                if ignore_ddx:
+                    continue
                 if not bridgeConfig[url_pices[1]][url_pices[2]].dxState[url_pices[4]] == current_time:
                     return [False, 0]
                 else:
@@ -79,6 +86,7 @@ def checkRuleConditions(rule, device, current_time, ignore_ddx=False):
                 return [False, 0]
         except Exception as e:
             logging.exception("rule " + rule.name + " failed, reason: " + str(type(e).__name__) + " " + str(e))
+            return [False, 0]
 
 
     if device_found:
