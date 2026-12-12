@@ -137,6 +137,35 @@ def _inject_stubs(bridge_cfg):
 
 
 # ---------------------------------------------------------------------------
+# Per-file module isolation
+# ---------------------------------------------------------------------------
+
+# Many test files put their own configManager stub in sys.modules at import time.
+# Emulator modules bind bridgeConfig when they are imported.
+# Thus each test file must import, and run with, its own copy of these modules.
+_moduleSnapshots = {}
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_make_collect_report(collector):
+    if not isinstance(collector, pytest.Module):
+        yield
+        return
+    _evict_emulator_modules()
+    yield
+    _moduleSnapshots[collector.path] = _emulator_modules()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    snapshot = _moduleSnapshots.get(item.path)
+    if snapshot is None:
+        return
+    _evict_emulator_modules()
+    sys.modules.update(snapshot)
+
+
+# ---------------------------------------------------------------------------
 # Unit-test global patch (autouse — every test)
 # ---------------------------------------------------------------------------
 
