@@ -3,9 +3,10 @@ import configManager
 import socket
 import json
 import uuid
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Dict, List, Tuple, Union, Generator
-from lights.protocols import tpkasa, wled, mqtt, hyperion, yeelight, hue, deconz, native_multi, tasmota, shelly, esphome, tradfri, elgato, govee
+from lights.protocols import tpkasa, wled, mqtt, hyperion, yeelight, hue, hue_bl, deconz, native_multi, tasmota, shelly, esphome, tradfri, elgato, govee
 from services import homeAssistantWS
 from HueObjects import Light, StreamEvent
 from functions.core import nextFreeId
@@ -38,7 +39,7 @@ def scanHost(host: str, port: int) -> int:
         int: The result of the connection attempt (0 if successful).
     """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.02)
+        sock.settimeout(0.04)
         return sock.connect_ex((host, port))
 
 def iter_ips(port: int) -> Generator[Tuple[str, int], None, None]:
@@ -96,7 +97,9 @@ def addNewLight(modelid: str, name: str, protocol: str, protocol_cfg: Dict) -> U
     """
     newLightID = nextFreeId(bridgeConfig, "lights")
     if modelid in lightTypes:
-        light = lightTypes[modelid]
+        # The catalog entries are shared templates. Copy before filling in this light,
+        # or every light of this model keeps one state/config object.
+        light = deepcopy(lightTypes[modelid])
         light.update({
             "name": name,
             "id_v1": newLightID,
@@ -110,7 +113,7 @@ def addNewLight(modelid: str, name: str, protocol: str, protocol_cfg: Dict) -> U
         rooms = [obj.id_v2 for obj in bridgeConfig["groups"].values()]
         lights = [obj.id_v2 for obj in bridgeConfig["lights"].values()]
         bridgeConfig["groups"]["0"].groupZeroStream(rooms, lights)
-        configManager.bridgeConfig.save_config(backup=False, resource="lights")
+        configManager.bridgeConfig.mark_dirty("lights")
         return newLightID
     return False
 
@@ -196,9 +199,13 @@ def is_light_matching(lightObj: Light.Light, light: Dict) -> bool:
                 lightObj.modelid == light["modelid"])
     if protocol in ["yeelight", "tasmota", "tradfri", "hyperion", "tpkasa"]:
         return lightObj.protocol_cfg["id"] == light["protocol_cfg"]["id"] and lightObj.modelid == light["modelid"]
-    if protocol in ["shelly", "native", "native_single", "esphome", "elgato"]:
+    if protocol in ["shelly", "native", "native_single", "elgato"]:
         return lightObj.protocol_cfg["mac"] == light["protocol_cfg"]["mac"] and lightObj.modelid == light["modelid"]
-    if protocol in ["hue", "deconz"]:
+    if protocol in ["esphome"]:
+        return (lightObj.protocol_cfg["mac"] == light["protocol_cfg"]["mac"] and
+                lightObj.modelid == light["modelid"] and
+                lightObj.name == light["name"])
+    if protocol in ["hue", "hue_bl", "deconz"]:
         return lightObj.protocol_cfg["uniqueid"] == light["protocol_cfg"]["uniqueid"] and lightObj.modelid == light["modelid"]
     if protocol == "wled":
         return (lightObj.protocol_cfg["mac"] == light["protocol_cfg"]["mac"] and
@@ -251,6 +258,8 @@ def discover_lights(detectedLights: List[Dict], device_ips: List[str]) -> None:
         wled.discover(detectedLights, device_ips)
     if bridgeConfig["config"]["hue"]:
         hue.discover(detectedLights, bridgeConfig["config"]["hue"])
+    if bridgeConfig["config"]["hue_bl"]["enabled"]:
+        hue_bl.discover(detectedLights)
     if bridgeConfig["config"]["shelly"]["enabled"]:
         shelly.discover(detectedLights, device_ips)
     if bridgeConfig["config"]["esphome"]["enabled"]:

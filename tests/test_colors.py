@@ -5,7 +5,9 @@ Pure color math, zero imports in the target module — no fixtures/stubs needed.
 These lock the *current* numeric behavior so the Phase-2 colors refactor
 (clamp8 / gammaCorrect helpers) stays byte-identical.
 """
+import colorsys
 import sys
+import unittest
 
 sys.path.insert(0, "BridgeEmulator")
 
@@ -89,11 +91,6 @@ def test_hsv_to_rgb_red_hue():
     assert hsv_to_rgb(0, 254, 254) == [255, 0, 0]
 
 
-def test_hsv_to_rgb_zero_saturation_is_black_channels():
-    # s=0 -> c=0 -> all channels 0 regardless of hue
-    assert hsv_to_rgb(20000, 0, 254) == [0, 0, 0]
-
-
 def test_hsv_to_rgb_green_sector():
     # hue in [10992, 21845): r=x, g=c, b=0 with full sat/val -> green dominant
     rgb = hsv_to_rgb(16000, 254, 254)
@@ -106,3 +103,33 @@ def test_hsv_to_rgb_wraps_high_hue():
     rgb = hsv_to_rgb(60000, 254, 254)
     assert len(rgb) == 3
     assert all(0 <= c <= 255 for c in rgb)
+
+
+def reference(h, s, v):
+    return [round(c * 255) for c in colorsys.hsv_to_rgb((h % 65536) / 65536, s / 254, v / 254)]
+
+
+class HsvToRgbTests(unittest.TestCase):
+    def test_issue_examples_fade_to_white_not_black(self):
+        self.assertEqual(hsv_to_rgb(0, 254, 254), [255, 0, 0])
+        self.assertEqual(hsv_to_rgb(0, 127, 254), [255, 128, 128])
+        self.assertEqual(hsv_to_rgb(0, 0, 254), [255, 255, 255])
+
+    def test_primary_and_secondary_hues(self):
+        self.assertEqual(hsv_to_rgb(21845, 254, 254), [0, 255, 0])   # 120 degrees
+        self.assertEqual(hsv_to_rgb(43690, 254, 254), [0, 0, 255])   # 240 degrees
+        self.assertEqual(hsv_to_rgb(10923, 254, 254), [255, 255, 0])  # 60 degrees
+        self.assertEqual(hsv_to_rgb(32768, 254, 254), [0, 255, 255])  # 180 degrees
+        self.assertEqual(hsv_to_rgb(54613, 254, 254), [255, 0, 255])  # 300 degrees
+
+    def test_matches_colorsys_across_the_range(self):
+        for h in range(0, 65536, 997):
+            for s in (0, 50, 127, 200, 254):
+                for v in (1, 64, 127, 254):
+                    got, want = hsv_to_rgb(h, s, v), reference(h, s, v)
+                    for a, b in zip(got, want):
+                        self.assertLessEqual(abs(a - b), 1, (h, s, v, got, want))
+
+
+if __name__ == "__main__":
+    unittest.main()

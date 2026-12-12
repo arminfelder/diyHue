@@ -240,16 +240,17 @@ def _newFormatButton(device, instance):
             _newFormatAction(action_cfg, group)
 
 
-def _oldFormatTimeBased(time_based, where):
+def _oldFormatTimeBased(slots, groups, turn_off):
     """Return True when lights were on and are now off."""
-    any_on = False
-    for group in _whereGroups(where):
-        if group.update_state()["any_on"] == True:
-            any_on = True
-            group.setV1Action({"on": False})
-    if any_on:
-        return True
-    _recallScenes(findTriggerTime(_buttonTimeSlots(time_based)))
+    if turn_off:
+        any_on = False
+        for group in groups:
+            if group.update_state()["any_on"] == True:
+                any_on = True
+                group.setV1Action({"on": False})
+        if any_on:
+            return True
+    _recallScenes(findTriggerTime(_buttonTimeSlots(slots)))
     return False
 
 
@@ -263,16 +264,30 @@ def _oldFormatButton(device, instance):
     buttons = instance.configuration["buttons"]
     if button not in buttons:
         return False
+    button_cfg = buttons[button]
     buttonAction = OLD_FORMAT_BUTTON_ACTIONS.get(buttonevent % 1000)
-    if buttonAction not in buttons[button]:
+    if buttonAction not in button_cfg:
         return False
-    action_cfg = buttons[button][buttonAction]
+    action_cfg = button_cfg[buttonAction]
+    # The Hue app stores "where" on each button. Older configurations have it once at the top level.
+    where = button_cfg.get("where", instance.configuration.get("where", []))
+    groups = [group for group in _whereGroups(where) if group is not None]
     if "time_based" in action_cfg:
-        return _oldFormatTimeBased(action_cfg["time_based"], instance.configuration["where"])
+        return _oldFormatTimeBased(action_cfg["time_based"], groups, True)
+    if "time_based_extended" in action_cfg:
+        cfg = action_cfg["time_based_extended"]
+        turn_off = cfg.get("with_off", {}).get("enabled", False)
+        return _oldFormatTimeBased(cfg.get("slots", []), groups, turn_off)
     if "scene_cycle" in action_cfg:
         callScene(random.choice(action_cfg["scene_cycle"])[0]["action"]["recall"]["rid"])
+    elif "scene_cycle_extended" in action_cfg:
+        slots = action_cfg["scene_cycle_extended"].get("slots", [])
+        if slots:
+            callScene(random.choice(slots)[0]["action"]["recall"]["rid"])
+    elif "recall_single_extended" in action_cfg:
+        _recallScenes(action_cfg["recall_single_extended"].get("actions", []))
     elif "action" in action_cfg:
-        for group in _whereGroups(instance.configuration["where"]):
+        for group in groups:
             _applySimpleAction(group, action_cfg["action"])
     return False
 

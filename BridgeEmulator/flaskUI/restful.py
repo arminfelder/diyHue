@@ -1,20 +1,21 @@
 import configManager
 import logManager
-from HueObjects import ApiUser, Group, EntertainmentConfiguration, Scene, Rule, ResourceLink, Sensor, Schedule
+from HueObjects import ApiUser, Group, EntertainmentConfiguration, Scene, Rule, ResourceLink, Sensor, Schedule, StreamEvent
 import weakref
 import uuid
 import json
 import os
-from subprocess import Popen
 from threading import Thread
 from datetime import datetime, timezone
 from lights.discover import scanForLights, manualAddLight
+from sensors.sensor_types import MOTION_SENSOR_MODELS
 from functions.core import capabilities, staticConfig, nextFreeId
 from flask_restful import Resource
 from flask import request
+from flaskUI.core import isLocalRequest
 from functions.rules import rulesProcessor
 from services.entertainment import entertainmentService
-from services.updateManager import githubCheck, versionCheck, githubInstall
+from services.updateManager import githubCheck, versionCheck, githubInstall, v1_apiversion
 from werkzeug.security import generate_password_hash
 
 try:
@@ -52,10 +53,53 @@ def authorize(username, resource='', resourceId='', resourceParam=''):
     return ["success"]
 
 
+# Config keys an app may change, as on a real Hue bridge (PUT /api/<user>/config).
+# Everything else (integrations, users, loglevel, swupdate2.install ...) only
+# for the diyHue web interface (its user from /get-key) and the bridge host.
+APP_WRITABLE_CONFIG = {"name", "zigbeechannel", "ipaddress", "dhcp", "netmask", "gateway",
+                       "proxyaddress", "proxyport", "UTC", "timezone", "linkbutton", "touchlink",
+                       "portalservices", "swupdate2"}
+APP_WRITABLE_SWUPDATE2 = {"checkforupdate", "autoinstall"}
+
+def fullConfigAccess(username):
+    if isLocalRequest():
+        return True
+    user = bridgeConfig["apiUsers"].get(username)
+    return user is not None and user.name == "WebUi"
+
+def _notModifiable(address, parameter):
+    return {"error": {"type": 8, "address": address, "description": "parameter, " + parameter + ", is not modifiable"}}
+
+def _invalidValue(address, parameter, value):
+    return {"error": {"type": 7, "address": address, "description": "invalid value, " + str(value) + ", for parameter, " + parameter}}
+
+def appConfigUpdate(putDict):
+    """Split an app's config change into what it may change and Hue errors per key."""
+    allowed, errors = {}, {}
+    for key, value in putDict.items():
+        address = "/config/" + key
+        if key not in APP_WRITABLE_CONFIG:
+            errors[key] = [_notModifiable(address, key)]
+        elif key == "swupdate2":
+            if not isinstance(value, dict):
+                errors[key] = [_invalidValue(address, key, value)]
+                continue
+            sub = {k: v for k, v in value.items() if k in APP_WRITABLE_SWUPDATE2}
+            rejected = [_notModifiable(address + "/" + k, k) for k in value if k not in APP_WRITABLE_SWUPDATE2]
+            if sub:
+                allowed[key] = sub
+            if rejected:
+                errors[key] = rejected
+        elif isinstance(value, dict) or (key == "linkbutton" and not isinstance(value, bool)):
+            errors[key] = [_invalidValue(address, key, value)]
+        else:
+            allowed[key] = value
+    return allowed, errors
+
 def buildConfig():
     result = staticConfig()
     config = bridgeConfig["config"]
-    result.update({"Hue Essentials key": config["Hue Essentials key"], "Remote API enabled": config["Remote API enabled"], "apiversion": config["apiversion"], "bridgeid": config["bridgeid"],
+    result.update({"Hue Essentials key": config["Hue Essentials key"], "Remote API enabled": config["Remote API enabled"], "apiversion": v1_apiversion(config["apiversion"], config["swversion"]), "bridgeid": config["bridgeid"],
                    "ipaddress": config["ipaddress"], "netmask": config["netmask"], "gateway": config["gateway"], "mac": config["mac"], "name": config["name"], "swversion": config["swversion"],
                    "swupdate2": config["swupdate2"], "timezone": config["timezone"], "discovery": config["discovery"]})
     result["UTC"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
@@ -90,7 +134,7 @@ class NewUser(Resource):
                     response[0]["success"]["clientkey"] = client_key
                 bridgeConfig["apiUsers"][username] = ApiUser.ApiUser(username, postDict["devicetype"], client_key)
                 logging.info(response)
-                configManager.bridgeConfig.save_config()
+                configManager.bridgeConfig.mark_dirty("config")
                 return response
             else:
                 logging.error("link button not pressed")
@@ -107,7 +151,7 @@ class NewUser(Resource):
 class ShortConfig(Resource):
     def get(self):
         config = bridgeConfig["config"]
-        return {"apiversion": config["apiversion"], "bridgeid": config["bridgeid"], "datastoreversion": staticConfig()["datastoreversion"], "factorynew": False, "mac": config["mac"], "modelid": "BSB002", "name": config["name"], "replacesbridgeid": None, "starterkitid": "", "swversion": config["swversion"]}
+        return {"apiversion": v1_apiversion(config["apiversion"], config["swversion"]), "bridgeid": config["bridgeid"], "datastoreversion": staticConfig()["datastoreversion"], "factorynew": False, "mac": config["mac"], "modelid": "BSB002", "name": config["name"], "replacesbridgeid": None, "starterkitid": "", "swversion": config["swversion"]}
 
 
 class EntireConfig(Resource):
@@ -142,7 +186,7 @@ class ResourceElements(Resource):
         elif resource == "config":
             config = bridgeConfig["config"]
 
-            return {"name": config["name"], "datastoreversion": staticConfig()["datastoreversion"], "swversion": config["swversion"], "apiversion": config["apiversion"], "mac": config["mac"], "bridgeid": config["bridgeid"], "factorynew": False, "replacesbridgeid": None, "modelid": staticConfig()["modelid"], "starterkitid": ""}
+            return {"name": config["name"], "datastoreversion": staticConfig()["datastoreversion"], "swversion": config["swversion"], "apiversion": v1_apiversion(config["apiversion"], config["swversion"]), "mac": config["mac"], "bridgeid": config["bridgeid"], "factorynew": False, "replacesbridgeid": None, "modelid": staticConfig()["modelid"], "starterkitid": ""}
         return [{"error": {"type": 1, "address": "/", "description": "unauthorized user"}}]
 
     def post(self, username, resource):
@@ -241,11 +285,13 @@ class ResourceElements(Resource):
             bridgeConfig[resource][new_object_id] = Schedule.Schedule(postDict)
         newObject = bridgeConfig[resource][new_object_id]
         if v2Resource != "none":
+            # The constructor already sent "add" before the lights, locations
+            # and light states were attached; this update carries the complete
+            # object (it used to go to a list nobody read).
             streamMessage = {"creationtime": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                              "data": [],
-                             "id_v1": "/" + resource + "/" + new_object_id,
                              "id": str(uuid.uuid4()),
-                             "type": "add"
+                             "type": "update"
                              }
             if resource == "groups":
                 if v2Resource == "room":
@@ -258,18 +304,22 @@ class ResourceElements(Resource):
                     streamMessage["data"].append(newObject.getV2GroupedLight())
             elif hasattr(newObject, 'getV2Api'):
                 streamMessage["data"].append(newObject.getV2Api())
-            bridgeConfig["temp"]["eventstream"].append(streamMessage)
+            if streamMessage["data"]:
+                StreamEvent(streamMessage)
             logging.debug(streamMessage)
         logging.info(json.dumps([{"success": {"id": new_object_id}}],
                                 sort_keys=True, indent=4, separators=(',', ': ')))
-        configManager.bridgeConfig.save_config(backup=False, resource=resource)
+        configManager.bridgeConfig.mark_dirty(resource)
         return [{"success": {"id": new_object_id}}]
 
     def put(self, username, resource):
         authorisation = authorize(username, resource)
         if "success" not in authorisation:
             return authorisation
-        putDict = request.get_json(force=True)
+        requestDict = putDict = request.get_json(force=True)
+        errors = {}
+        if resource == "config" and not fullConfigAccess(username):
+            putDict, errors = appConfigUpdate(requestDict)
         # apply timezone OS variable
         if resource == "config" and "timezone" in putDict:
             os.environ['TZ'] = putDict["timezone"]
@@ -277,6 +327,8 @@ class ResourceElements(Resource):
                 tzset()
 
         for key, value in putDict.items():
+            if resource == "config" and key == "linkbutton" and not isinstance(value, dict):
+                continue  # handled below, a bool must not replace the timestamp
             if isinstance(value, dict):
                 bridgeConfig[resource][key].update(value)
             else:
@@ -298,16 +350,19 @@ class ResourceElements(Resource):
                 logManager.logger.configure_logger(putDict["loglevel"])
                 logging.info("Change log level to: " + str(logManager.logger.get_level_name()))
             if "linkbutton" in putDict:
-                if type(putDict["linkbutton"]) == bool:
+                # only true presses the link button (false used to press it too)
+                if putDict["linkbutton"] is True:
                     bridgeConfig["config"]["linkbutton"] = {"lastlinkbuttonpushed": datetime.now().timestamp()}
 
         # build response list
         responseList = []
         response_location = "/" + resource + "/"
-        for key, value in putDict.items():
-            responseList.append({"success": {response_location + key: value}})
+        for key in requestDict:
+            if key in putDict:
+                responseList.append({"success": {response_location + key: putDict[key]}})
+            responseList.extend(errors.get(key, []))
         logging.debug(responseList)
-        configManager.bridgeConfig.save_config(backup=False, resource=resource)
+        configManager.bridgeConfig.mark_dirty(resource)
         return responseList
 
 
@@ -369,12 +424,17 @@ class Element(Resource):
             if "stream" in putDict:
                 if "active" in putDict["stream"]:
                     if putDict["stream"]["active"]:
-                        logging.info("start hue entertainment")
-                        Thread(target=entertainmentService, args=[
-                               bridgeConfig["groups"][resourceid], bridgeConfig["apiUsers"][username]]).start()
+                        if not bridgeConfig["groups"][resourceid].stream["active"]:
+                            logging.info("start hue entertainment")
+                            bridgeConfig["groups"][resourceid].update_attr({"stream": {"active": True}})
+                            Thread(target=entertainmentService, args=[
+                                   bridgeConfig["groups"][resourceid], bridgeConfig["apiUsers"][username]]).start()
                     else:
                         logging.info("stop hue entertainent")
-                        Popen(["killall", "openssl"])
+                        proc = bridgeConfig["groups"][resourceid].stream.get("_proc")
+                        if proc:
+                            proc.kill()
+                        bridgeConfig["groups"][resourceid].update_attr({"stream": {"active": False}})
             if "action" in putDict:
                 bridgeConfig["groups"][resourceid].dxState["any_on"] = currentTime
             # lights where removed from group, delete scenes
@@ -403,9 +463,9 @@ class Element(Resource):
                         del bridgeConfig[pices[1]][pices[2]]
                 except:
                     logging.info("link not found")
-            configManager.bridgeConfig.save_config()
+            configManager.bridgeConfig.mark_dirty("resourcelinks")
         # delete also light and temperature sensor
-        if resource == "sensors" and bridgeConfig["sensors"][resourceid].modelid == "SML001":
+        if resource == "sensors" and bridgeConfig["sensors"][resourceid].modelid in MOTION_SENSOR_MODELS:
             for sensor in list(bridgeConfig["sensors"].keys()):
                 if bridgeConfig["sensors"][sensor].uniqueid != None and bridgeConfig["sensors"][sensor].uniqueid[:-1] == bridgeConfig["sensors"][resourceid].uniqueid[:-1] and bridgeConfig["sensors"][sensor].id_v1 != resourceid:
                     del bridgeConfig["sensors"][sensor]
@@ -417,12 +477,13 @@ class Element(Resource):
                 if bridgeConfig["scenes"][scene].type == "GroupScene":
                     if bridgeConfig["scenes"][scene].group().id_v1 == resourceid:
                         del bridgeConfig["scenes"][scene]
+            configManager.bridgeConfig.mark_dirty("scenes")  # cascaded scene deletions
         if resource in ["groups", "lights"]:
             GroupZeroMessage() # trigger stream messages
         if resource == "lights":
-            configManager.bridgeConfig.save_config(backup=False, resource='groups')
-            configManager.bridgeConfig.save_config(backup=False, resource='scenes')
-        configManager.bridgeConfig.save_config(backup=False, resource=resource)
+            configManager.bridgeConfig.mark_dirty("groups")
+            configManager.bridgeConfig.mark_dirty("scenes")
+        configManager.bridgeConfig.mark_dirty(resource)
         return [{"success": "/" + resource + "/" + resourceid + " deleted."}]
 
 
@@ -440,19 +501,24 @@ class ElementParam(Resource):
         putDict = request.get_json(force=True)
         currentTime = datetime.now()
         logging.info(putDict)
-        if resource == "lights" and param == "state":  # state is applied to a light
-            bridgeConfig[resource][resourceid].setV1State(putDict)
-        elif param == "action":  # state is applied to a light
-            if "scene" in putDict:
-                bridgeConfig[resource][resourceid].setV1Action(
-                    state={}, scene=bridgeConfig["scenes"][putDict["scene"]])
-            else:
-                bridgeConfig[resource][resourceid].setV1Action(
-                    state=putDict, scene=None)
-            if "on" in putDict:
-                bridgeConfig["groups"][resourceid].dxState["any_on"] = currentTime
-                bridgeConfig["groups"][resourceid].dxState["all_on"] = currentTime
-                rulesProcessor(bridgeConfig[resource][resourceid], currentTime)
+        from services.homeAssistantWS import MappingUnavailable
+        try:
+            if resource == "lights" and param == "state":  # state is applied to a light
+                bridgeConfig[resource][resourceid].setV1State(putDict)
+            elif param == "action":  # state is applied to a light
+                if "scene" in putDict:
+                    bridgeConfig[resource][resourceid].setV1Action(
+                        state={}, scene=bridgeConfig["scenes"][putDict["scene"]])
+                else:
+                    bridgeConfig[resource][resourceid].setV1Action(
+                        state=putDict, scene=None)
+                if "on" in putDict:
+                    bridgeConfig["groups"][resourceid].dxState["any_on"] = currentTime
+                    bridgeConfig["groups"][resourceid].dxState["all_on"] = currentTime
+                    rulesProcessor(bridgeConfig[resource][resourceid], currentTime)
+        except MappingUnavailable:
+            return [{"error": {"type": 901, "address": "/" + resource + "/" + resourceid + "/" + param,
+                               "description": "Home Assistant mapping unavailable"}}]
         if resource == "sensors" and param == "state":
             bridgeConfig[resource][resourceid].state.update(putDict)
             for state in putDict.keys():
@@ -475,6 +541,7 @@ class ElementParam(Resource):
         if "success" not in authorisation:
             return authorisation
         if resourceid == "whitelist":
+            affected = set()
             for config in ["lights", "groups", "scenes", "rules", "resourcelinks", "schedules", "sensors"]:
                 for object in bridgeConfig[config]:
                     if "owner" in bridgeConfig[config][object].getV1Api():
@@ -482,15 +549,18 @@ class ElementParam(Resource):
                         if current_owner == param:
                             logging.debug("transfer ownership from: " + str(current_owner) + " to: " + str(username))
                             bridgeConfig[config][object].owner = bridgeConfig["apiUsers"][username]
+                            affected.add(config)
             logging.debug("Deleted api user: " + str(param) + " " + bridgeConfig["apiUsers"][param].name)
             del bridgeConfig["apiUsers"][param]
-            configManager.bridgeConfig.save_config()
+            configManager.bridgeConfig.mark_dirty("config")
+            for r in affected:
+                configManager.bridgeConfig.mark_dirty(r)
             return [{"success": "/" + resource + "/" + resourceid + "/" + param + " deleted."}]
         if param not in bridgeConfig[resource][resourceid]:
             return [{"error": {"type": 4, "address": "/" + resource + "/" + resourceid, "description": "method, DELETE, not available for resource,  " + resource + "/" + resourceid}}]
 
         del bridgeConfig[resource][resourceid][param]
-        configManager.bridgeConfig.save_config()
+        configManager.bridgeConfig.mark_dirty(resource)
         return [{"success": "/" + resource + "/" + resourceid + "/" + param + " deleted."}]
 
 class ElementParamId(Resource):
