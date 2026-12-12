@@ -98,9 +98,14 @@ def threadNoMotion(actionsToExecute, device, group):
 
 SIMPLE_GROUP_ACTIONS = {
     "all_off": {"on": False},
+    # The real bridge keeps the last brightness and color and only sets on:true.
+    "last_on": {"on": True},
     "dim_up": {"bri_inc": +30},
     "dim_down": {"bri_inc": -30},
 }
+
+# group id_v2 -> True when the next dim_alternate step dims up.
+_dim_alternate_up = {}
 
 # buttonevent % 1000 -> action key, per configuration format.
 NEW_FORMAT_BUTTON_ACTIONS = {
@@ -135,11 +140,51 @@ def _buttonNumber(buttonevent):
     return 4
 
 
-def _recallScenes(actions):
+def _recallSmartScene(rid):
+    for obj in bridgeConfig.get("smart_scene", {}).values():
+        if obj.id_v2 == rid:
+            obj.activate({"recall": {"action": "activate"}})
+            return
+    logging.info("smart_scene not found " + rid)
+
+
+def _recallTarget(recall):
+    rtype = recall.get("rtype")
+    if rtype == "scene":
+        callScene(recall["rid"])
+    elif rtype == "smart_scene":
+        _recallSmartScene(recall["rid"])
+    else:
+        # The real bridge also accepts "recipe". diyHue has no recipes.
+        logging.info("recall of rtype " + str(rtype) + " is not supported")
+
+
+def _recallScenes(actions, groups=()):
+    """Run recall_single items. An item is a scene/smart_scene recall or an action_enum string.
+    Enum strings apply to groups."""
     for action in actions:
         target = action["action"]
-        if "recall" in target and target["recall"]["rtype"] == "scene":
-            callScene(target["recall"]["rid"])
+        if isinstance(target, str):
+            for group in groups:
+                _applySimpleAction(group, target)
+        elif "recall" in target:
+            _recallTarget(target["recall"])
+
+
+def _turnOffIfOn(groups):
+    """with_off behavior. Return True when a group was on and is now off."""
+    turned_off = False
+    for group in groups:
+        if group.update_state()["any_on"]:
+            group.setV1Action({"on": False})
+            turned_off = True
+    return turned_off
+
+
+def _recallSingleExtended(cfg, groups):
+    if cfg.get("with_off", {}).get("enabled", False) and _turnOffIfOn(groups):
+        return
+    _recallScenes(cfg.get("actions", []), groups)
 
 
 def _buttonTimeSlots(slots):
@@ -162,9 +207,25 @@ def _whereGroups(where):
             yield findGroup(resource["group"]["rid"], resource["group"]["rtype"])
 
 
+def _homeOff():
+    home = bridgeConfig["groups"].get("0")
+    if home is not None:
+        home.setV1Action({"on": False})
+
+
+def _dimAlternate(group):
+    up = _dim_alternate_up.get(group.id_v2, True)
+    _dim_alternate_up[group.id_v2] = not up
+    group.setV1Action(dict(SIMPLE_GROUP_ACTIONS["dim_up" if up else "dim_down"]))
+
+
 def _applySimpleAction(group, act):
     if act in SIMPLE_GROUP_ACTIONS:
         group.setV1Action(dict(SIMPLE_GROUP_ACTIONS[act]))
+    elif act == "home_off":
+        _homeOff()
+    elif act == "dim_alternate":
+        _dimAlternate(group)
 
 
 def _deviceIds(device):
@@ -206,14 +267,14 @@ def _newFormatTimeBased(cfg, group):
         group.setV1Action({"on": False})
         return
     allTimes = _buttonTimeSlots(cfg.get("slots", []))
-    _recallScenes(findTriggerTime(allTimes))
+    _recallScenes(findTriggerTime(allTimes), [group])
 
 
 def _newFormatAction(action_cfg, group):
     if "time_based_extended" in action_cfg:
         _newFormatTimeBased(action_cfg["time_based_extended"], group)
     elif "recall_single_extended" in action_cfg:
-        _recallScenes(action_cfg["recall_single_extended"].get("actions", []))
+        _recallSingleExtended(action_cfg["recall_single_extended"], [group])
     elif "scene_cycle_extended" in action_cfg:
         slots = action_cfg["scene_cycle_extended"].get("slots", [])
         if slots:
@@ -250,7 +311,7 @@ def _oldFormatTimeBased(slots, groups, turn_off):
                 group.setV1Action({"on": False})
         if any_on:
             return True
-    _recallScenes(findTriggerTime(_buttonTimeSlots(slots)))
+    _recallScenes(findTriggerTime(_buttonTimeSlots(slots)), groups)
     return False
 
 
@@ -285,7 +346,7 @@ def _oldFormatButton(device, instance):
         if slots:
             callScene(random.choice(slots)[0]["action"]["recall"]["rid"])
     elif "recall_single_extended" in action_cfg:
-        _recallScenes(action_cfg["recall_single_extended"].get("actions", []))
+        _recallSingleExtended(action_cfg["recall_single_extended"], groups)
     elif "action" in action_cfg:
         for group in groups:
             _applySimpleAction(group, action_cfg["action"])
@@ -369,7 +430,8 @@ def _presence(device, instance):
     actions = findTriggerTime(_motionTimeSlots(instance.configuration["when"]["timeslots"]))
     if motion:
         if not any_on and "recall_single" in actions["on_motion"]:
-            _recallScenes(actions["on_motion"]["recall_single"])
+            groups = [g for g in _whereGroups(instance.configuration["where"]) if g is not None]
+            _recallScenes(actions["on_motion"]["recall_single"], groups)
         return
     logging.info("no motion")
     if any_on:
