@@ -484,7 +484,7 @@ def _rotaryDetails(data, action):
     # instead of dropping them, so dimming can be proportional.
     details = {
         "direction": "counter_clock_wise" if "down" in action else "clock_wise",
-        "rotary_step_size": data.get("action_step_size", 8),
+        "rotary_step_size": data.get("action_step_size") or 8,
     }
     # honour the device's own ramp time (seconds -> centiseconds)
     if data.get("action_transition_time") is not None:
@@ -499,6 +499,17 @@ def _rotarySibling(device, friendly_name):
         return device
     for sensor in bridgeConfig["sensors"].values():
         if sensor.protocol == "mqtt" and sensor.protocol_cfg.get("friendly_name") == friendly_name and sensor.type == "ZLLRelativeRotary":
+            return sensor
+    return device
+
+
+def _switchSibling(device, friendly_name):
+    """Return the ZLLSwitch that shares the friendly_name of the dial, or device when there is no such sensor.
+    getObject() can resolve the dial first. Button events must not run the rotary automation."""
+    if device.type != "ZLLRelativeRotary":
+        return device
+    for sensor in bridgeConfig["sensors"].values():
+        if sensor.protocol == "mqtt" and sensor.protocol_cfg.get("friendly_name") == friendly_name and sensor.type == "ZLLSwitch":
             return sensor
     return device
 
@@ -551,6 +562,8 @@ def _onSensorMessage(device, friendly_name, data, current_time):
                 return False
             convertedPayload.update(_rotaryDetails(data, action))
             device = _rotarySibling(device, friendly_name)
+        elif "buttonevent" in convertedPayload:
+            device = _switchSibling(device, friendly_name)
     _applySensorPayload(device, convertedPayload, current_time)
     return True
 
@@ -562,7 +575,7 @@ def _onLightMessage(device, data):
         state["on"] = data["state"] == "ON"
         v2State.update({"on": {"on": state["on"]}})
         device.genStreamEvent(v2State)
-    if "brightness" in data:
+    if isinstance(data.get("brightness"), (int, float)):
         state["bri"] = data["brightness"]
         v2State.update({"dimming": {"brightness": round(state["bri"] / 2.54, 2)}})
         device.genStreamEvent(v2State)
