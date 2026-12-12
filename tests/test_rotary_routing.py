@@ -51,7 +51,7 @@ def _fresh_mqtt(cfg):
     return mqtt
 
 
-def _make_pair(cfg_sensors):
+def _make_pair(cfg_sensors, rotary_first=False):
     from HueObjects.Sensor import Sensor
     sw_id, rot_id = str(uuid.uuid4()), str(uuid.uuid4())
     common = {"modelid": "RDM002", "protocol": "mqtt",
@@ -60,8 +60,12 @@ def _make_pair(cfg_sensors):
     rot = Sensor({**common, "name": NAME, "id_v1": "11", "id_v2": rot_id,
                   "type": "ZLLRelativeRotary", "parent_id_v2": sw_id})
     # switch inserted first, so getObject() resolves the switch (reproduces the bug)
-    cfg_sensors["10"] = sw
-    cfg_sensors["11"] = rot
+    if rotary_first:
+        cfg_sensors["11"] = rot
+        cfg_sensors["10"] = sw
+    else:
+        cfg_sensors["10"] = sw
+        cfg_sensors["11"] = rot
     return sw, rot
 
 
@@ -72,11 +76,11 @@ def _msg(payload: dict):
     return m
 
 
-def _setup():
+def _setup(rotary_first=False):
     sensors = {}
     cfg = _stub_config(sensors)
     mqtt = _fresh_mqtt(cfg)
-    sw, rot = _make_pair(sensors)
+    sw, rot = _make_pair(sensors, rotary_first)
     calls = []
     mqtt.checkBehaviorInstances = lambda dev: calls.append(dev)
     return mqtt, sw, rot, calls
@@ -91,6 +95,9 @@ BRIGHTNESS_STEP_UP = {"action": "brightness_step_up", "action_direction": None,
                       "action_transition_time": 0.05, "action_type": None,
                       "battery": 100, "brightness": None, "linkquality": 216}
 BUTTON_1_RELEASE = {"action": "button_1_press_release", "battery": 100, "linkquality": 216}
+BUTTON_1_PRESS = {"action": "button_1_press", "action_direction": None,
+                  "action_step_size": None, "action_time": None, "action_type": None,
+                  "battery": 100, "brightness": None, "linkquality": 204}
 BATTERY_ONLY = {"battery": 95, "linkquality": 216}   # no "action" key
 
 
@@ -124,3 +131,21 @@ class TestRotaryRouting:
         mqtt.on_message(MagicMock(), None, _msg(BUTTON_1_RELEASE))
         assert calls == [sw]
         assert sw.state["buttonevent"] == 1002
+
+
+class TestRotaryResolvedFirst:
+    """getObject() resolves the dial when it is stored before the switch."""
+
+    def test_button_press_routes_to_switch(self):
+        mqtt, sw, rot, calls = _setup(rotary_first=True)
+        rot.state["direction"] = "counter_clock_wise"   # stale from the last turn
+        mqtt.on_message(MagicMock(), None, _msg(BUTTON_1_PRESS))
+        assert calls == [sw]
+        assert sw.state["buttonevent"] == 1000
+        assert "buttonevent" not in rot.state
+
+    def test_brightness_step_still_routes_to_rotary(self):
+        mqtt, sw, rot, calls = _setup(rotary_first=True)
+        mqtt.on_message(MagicMock(), None, _msg(BRIGHTNESS_STEP_UP))
+        assert calls == [rot]
+        assert rot.state["rotary_step_size"] == 87
