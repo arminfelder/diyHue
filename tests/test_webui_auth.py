@@ -44,10 +44,11 @@ def test_local_save_and_restart_stay_available_for_updater(app_client, no_restar
     assert len(no_restart) == 1
 
 
-def test_request_from_bridge_own_address_counts_as_local(app_client, bridge_cfg):
+def test_bridge_lan_address_needs_login_when_bound_to_all_addresses(app_client, bridge_cfg):
+    # githubInstall.sh reaches the bridge through loopback or the bind address, not the LAN address.
     bridge_cfg["config"]["ipaddress"] = "192.0.2.50"
     own = {"REMOTE_ADDR": "192.0.2.50"}
-    assert app_client.get("/save", environ_base=own).status_code == 200
+    assert app_client.get("/save", environ_base=own).status_code == 302
 
 
 @pytest.fixture()
@@ -58,10 +59,13 @@ def logged_in(app_client, bridge_cfg):
         session["_fresh"] = True
 
 
-def test_logged_in_remote_user_gets_key(app_client, logged_in, api_key):
+def test_logged_in_remote_user_gets_web_ui_key(app_client, logged_in, api_key, bridge_cfg):
     resp = app_client.get("/get-key", environ_base=REMOTE)
     assert resp.status_code == 200
-    assert resp.get_data(as_text=True) == api_key
+    key = resp.get_data(as_text=True)
+    # The web interface has its own user. It never gets the key of an app.
+    assert key != api_key
+    assert bridge_cfg["apiUsers"][key].name == "WebUi"
 
 
 def test_logged_in_remote_user_can_save_and_restart(app_client, logged_in, no_restart):

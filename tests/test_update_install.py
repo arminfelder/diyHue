@@ -21,7 +21,7 @@ def test_install_runs_script_without_shell(app_client, popen_calls):
     _request_install(app_client, {})
     assert len(popen_calls) == 1
     args, kwargs = popen_calls[0]
-    assert args[0] == ["sh", "githubInstall.sh", "127.0.0.1", "allreadytoinstall"]
+    assert args[0] == ["sh", "githubInstall.sh", "http://127.0.0.1:80", "allreadytoinstall"]
     assert not kwargs.get("shell", False)
 
 
@@ -30,10 +30,11 @@ def test_install_runs_script_without_shell(app_client, popen_calls):
     "-o /tmp/x http://example.com",
     "$(id)",
 ])
-def test_install_refuses_address_that_is_not_an_ip(app_client, popen_calls, bridge_cfg, address):
+def test_config_address_never_reaches_the_command(app_client, popen_calls, address):
     _request_install(app_client, {"ipaddress": address})
-    assert popen_calls == []
-    assert bridge_cfg["config"]["swupdate2"]["state"] != "installing"
+    args = popen_calls[0][0][0]
+    assert args[2] == "http://127.0.0.1:80"
+    assert all(address not in arg for arg in args)
 
 
 def test_install_marks_update_as_installing(app_client, popen_calls, bridge_cfg):
@@ -47,6 +48,8 @@ def test_install_request_without_ready_update_does_nothing(app_client, popen_cal
     assert bridge_cfg["config"]["swupdate2"]["state"] == "noupdates"
 
 
-def test_install_accepts_ipv6_bridge_address(app_client, popen_calls):
-    _request_install(app_client, {"ipaddress": "fd00::1"})
-    assert popen_calls[0][0][0][2] == "fd00::1"
+def test_install_uses_ipv6_bind_address(app_client, popen_calls, monkeypatch):
+    import sys
+    monkeypatch.setitem(sys.modules["configManager"].runtimeConfig.arg, "BIND_IP", "fd00::1")
+    _request_install(app_client, {})
+    assert popen_calls[0][0][0][2] == "http://[fd00::1]:80"
