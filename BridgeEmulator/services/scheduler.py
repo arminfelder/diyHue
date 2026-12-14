@@ -199,7 +199,7 @@ def _slotStartTime(start, sunset):
 
 
 def _resolvedTimeslots(timeslots, sunset):
-    """Return a copy of timeslots. Each start_time gets "time" as "HH:MM:SS" and "instance" as its index."""
+    """Return a copy of timeslots. Each start_time gets "time" as "HH:MM:SS"."""
     slots = deepcopy(timeslots)
     sunset_slot = -1
     for index, slot in enumerate(slots):
@@ -211,18 +211,31 @@ def _resolvedTimeslots(timeslots, sunset):
         if sunset_slot > 0 and index == sunset_slot + 1 and sunset > start_time:
             start_time = (datetime.strptime(sunset, "%H:%M:%S") + timedelta(minutes=30)).strftime("%H:%M:%S")
         start["time"] = start_time
-        start["instance"] = index
     return slots
 
 
-def _currentTimeslot(slots, fallback):
-    ordered = sorted(slots, key=lambda x: datetime.strptime(x["start_time"]["time"], "%H:%M:%S"))
-    now = datetime.now().strftime("%H:%M:%S")
-    active_timeslot = fallback
-    for slot in ordered:
-        if now >= slot["start_time"]["time"]:
-            active_timeslot = slot["start_time"]["instance"]
-    return active_timeslot
+def _fadeStart(slot_time, index, last_index, transition_seconds):
+    start = datetime.strptime(slot_time, "%H:%M:%S")
+    # The fade must end at the slot time. The night slot (the last slot) fades from its slot time.
+    if index == last_index:
+        return start.time()
+    return (start - timedelta(seconds=transition_seconds)).time()
+
+
+def _currentTimeslot(slots, transition_seconds):
+    """Return the index of the slot whose fade start passed most recently."""
+    if not slots:
+        return 0
+    last_index = len(slots) - 1
+    fade_starts = sorted(
+        (_fadeStart(slot["start_time"]["time"], index, last_index, transition_seconds), index)
+        for index, slot in enumerate(slots))
+    now = datetime.now().time()
+    passed_today = [index for fade_start, index in fade_starts if fade_start <= now]
+    if passed_today:
+        return passed_today[-1]
+    # No fade start passed today. The slot that started last yesterday is still active.
+    return fade_starts[-1][1]
 
 
 def _runSmartScene(obj):
@@ -232,7 +245,8 @@ def _runSmartScene(obj):
     if hasattr(obj, "recurrence") and not _todayIn(obj.recurrence):
         return
     slots = _resolvedTimeslots(obj.timeslots, sunset)
-    active_timeslot = _currentTimeslot(slots, obj.active_timeslot)
+    transition_seconds = obj.speed // 1000
+    active_timeslot = _currentTimeslot(slots, transition_seconds)
     if obj.active_timeslot == active_timeslot:
         return
     obj.active_timeslot = active_timeslot

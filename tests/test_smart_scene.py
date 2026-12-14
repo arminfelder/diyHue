@@ -60,6 +60,44 @@ class SmartSceneTests(unittest.TestCase):
         self.assertEqual(smart_scene.getV2Api()["state"], "inactive")
         findGroup.assert_not_called()
 
+    def _natural_light(self, **extra):
+        data = {"name": "Natural light", "id_v1": "1",
+                "group": {"rid": "living-room", "rtype": "room"},
+                "timeslots": [{"target": {"rid": "bright", "rtype": "scene"}}],
+                "recurrence": ["monday", "tuesday", "wednesday", "thursday",
+                               "friday", "saturday", "sunday"]}
+        data.update(extra)
+        return SmartScene(data)
+
+    def test_activate_recalls_the_timeslot_scene_without_the_slow_transition(self):
+        smart_scene = self._natural_light(transition_duration=60000)
+        target = Mock()
+        with patch.object(v2restapi, "getObject", return_value=target):
+            smart_scene.activate({"recall": {"action": "activate"}})
+
+        target.activate.assert_called_once_with({"recall": {"action": "active"}})
+        self.assertEqual(smart_scene.state, "active")
+
+    def test_activate_emits_an_active_state_event(self):
+        import HueObjects
+        smart_scene = self._natural_light()
+        HueObjects.eventstream = []
+        with patch.object(v2restapi, "getObject", return_value=Mock()):
+            smart_scene.activate({"recall": {"action": "activate"}})
+
+        updates = [event for event in HueObjects.eventstream if event["type"] == "update"]
+        self.assertEqual(updates[-1]["data"][0]["state"], "active")
+        self.assertEqual(updates[-1]["data"][0]["id"], smart_scene.id_v2)
+
+    def test_transition_duration_survives_save_and_reload(self):
+        saved = self._natural_light(transition_duration=5000).save()
+        saved["id_v1"] = "1"
+
+        self.assertEqual(SmartScene(saved).speed, 5000)
+
+    def test_legacy_speed_key_is_still_loaded(self):
+        self.assertEqual(self._natural_light(speed=7000).speed, 7000)
+
 
 if __name__ == "__main__":
     unittest.main()
