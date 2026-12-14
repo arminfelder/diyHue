@@ -81,6 +81,7 @@ class Scene():
                 light.dynamics["status"] = "none"
                 logging.debug("Stop Dynamic scene play for " + light.name)
             if len(data) > 0:
+                state = dict(state)
                 transitiontime = 0
                 if "seconds" in data:
                     transitiontime += data["seconds"] * 10

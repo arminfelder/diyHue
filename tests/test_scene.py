@@ -75,7 +75,20 @@ def test_activate_applies_transitiontime_from_seconds():
 
     scene.activate({"seconds": 2, "minutes": 0})
 
-    assert state["transitiontime"] == 20  # seconds * 10
+    assert light.setv1_calls[-1]["transitiontime"] == 20  # seconds * 10
+
+
+def test_activate_transition_does_not_stick_to_the_stored_lightstate():
+    light = FakeLight()
+    scene = _make_scene()
+    state = {"on": True, "bri": 200}
+    _seed(scene, light, state)
+
+    scene.activate({"recall": {"action": "active", "duration": 60000}})
+    scene.activate({})
+
+    assert "transitiontime" not in state
+    assert "transitiontime" not in light.setv1_calls[-1]
 
 
 def test_activate_recall_deactivate_sets_inactive():

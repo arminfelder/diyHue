@@ -22,7 +22,7 @@ class SmartScene():
         ).strftime("%Y-%m-%dT%H:%M:%S")
         self.timeslots = data["timeslots"] if "timeslots" in data else {}
         self.recurrence = data["recurrence"] if "recurrence" in data else {}
-        self.speed = data["transition_duration"] if "transition_duration" in data else self.DEFAULT_SPEED
+        self.speed = data.get("transition_duration") or data.get("speed") or self.DEFAULT_SPEED
         self.group = data["group"] if "group" in data else None
         self.state = data["state"] if "state" in data else "inactive"
         self.active_timeslot = data["active_timeslot"] if "active_timeslot" in data else 0
@@ -50,11 +50,13 @@ class SmartScene():
             if data["recall"]["action"] == "activate":
                 logging.debug("activate smart_scene: " + self.name + " scene: " + str(self.active_timeslot))
                 self.state = "active"
+                self._emitState()
                 if datetime.now().strftime("%A").lower() in self.recurrence:
                     from flaskUI.v2restapi import getObject
                     target_object = getObject(self.timeslots[self.active_timeslot]["target"]["rtype"], self.timeslots[self.active_timeslot]["target"]["rid"])
-                    putDict = {"recall": {"action": "active", "duration": self.speed}}
-                    target_object.activate(putDict)
+                    # transition_duration applies only to timeslot changes.
+                    # Activation recalls the scene with the default transition.
+                    target_object.activate({"recall": {"action": "active"}})
                 return
             if data["recall"]["action"] == "deactivate":
                 from functions.scripts import findGroup
@@ -84,6 +86,9 @@ class SmartScene():
         the current scene and keep switching timeslots.
         """
         self.state = "inactive"
+        self._emitState()
+
+    def _emitState(self):
         streamMessage = {"creationtime": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                          "data": [{"id": self.id_v2, "id_v1": "/smart_scene/" + self.id_v1, "state": self.state, "type": "smart_scene"}],
                          "id": str(uuid.uuid4()),
@@ -124,6 +129,6 @@ class SmartScene():
         if self.timeslots != None:
             result["timeslots"] = self.timeslots
             result["recurrence"] = self.recurrence
-        result["speed"] = self.speed or self.DEFAULT_SPEED
+        result["transition_duration"] = self.speed or self.DEFAULT_SPEED
 
         return result

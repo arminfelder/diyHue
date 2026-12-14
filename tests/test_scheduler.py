@@ -219,9 +219,9 @@ def _slot(kind, hour=0, minute=0, second=0):
     return {"start_time": start, "target": {"rid": "x", "rtype": "scene"}}
 
 
-def _smart_scene(timeslots, active_timeslot=0, state="active"):
+def _smart_scene(timeslots, active_timeslot=0, state="active", speed=0):
     return SimpleNamespace(name="natural", timeslots=timeslots,
-                           active_timeslot=active_timeslot, state=state)
+                           active_timeslot=active_timeslot, state=state, speed=speed)
 
 
 class TestSmartScenes:
@@ -267,6 +267,38 @@ class TestSmartScenes:
         tick.cfg["smart_scene"]["1"] = obj
         tick.run(datetime(2026, 12, 6, 16, 0, 0))
         assert obj.active_timeslot == 1
+
+    def test_fade_starts_one_transition_before_the_slot_start(self, tick):
+        obj = _smart_scene([_slot("time", 6), _slot("time", 7), _slot("time", 22)], speed=60000)
+        tick.cfg["smart_scene"]["1"] = obj
+        tick.run(datetime(2026, 12, 6, 6, 58, 59))
+        assert obj.active_timeslot == 0
+        tick.run(datetime(2026, 12, 6, 6, 59, 0))
+        assert obj.active_timeslot == 1
+        tick.recall.assert_called_once_with(obj)
+
+    def test_night_slot_start_is_not_shifted(self, tick):
+        obj = _smart_scene([_slot("time", 6), _slot("time", 7), _slot("time", 22)],
+                           active_timeslot=1, speed=60000)
+        tick.cfg["smart_scene"]["1"] = obj
+        tick.run(datetime(2026, 12, 6, 21, 59, 0))
+        assert obj.active_timeslot == 1
+        tick.run(datetime(2026, 12, 6, 22, 0, 0))
+        assert obj.active_timeslot == 2
+
+    def test_time_before_the_first_slot_keeps_the_night_slot(self, tick):
+        obj = _smart_scene([_slot("time", 6), _slot("time", 7), _slot("time", 22)],
+                           active_timeslot=0, speed=60000)
+        tick.cfg["smart_scene"]["1"] = obj
+        tick.run(datetime(2026, 12, 6, 3, 0, 0))
+        assert obj.active_timeslot == 2
+
+    def test_shift_wraps_over_midnight(self, tick):
+        obj = _smart_scene([_slot("time", 0), _slot("time", 7), _slot("time", 22)],
+                           active_timeslot=2, speed=60000)
+        tick.cfg["smart_scene"]["1"] = obj
+        tick.run(datetime(2026, 12, 6, 23, 59, 0))
+        assert obj.active_timeslot == 0
 
 
 class TestMaintenance:
