@@ -48,6 +48,7 @@ class HueDimmerBehaviorTests(unittest.TestCase):
         scenes = patch.object(behavior_instance, "callScene")
         self.callScene = scenes.start()
         self.addCleanup(scenes.stop)
+        behavior_instance._last_press.clear()
 
     def press(self, config, buttonevent):
         CONFIG.update({"sensors": {}, "behavior_instance": {"1": config}})
@@ -66,7 +67,7 @@ class HueDimmerBehaviorTests(unittest.TestCase):
 
         self.callScene.assert_called_once_with(SCENE_RID)
 
-    def test_time_based_extended_with_off_turns_the_room_off_when_on(self):
+    def test_time_based_extended_with_off_turns_the_room_off_on_a_repeated_press(self):
         self.group.update_state.return_value = {"any_on": True}
         where = [{"group": {"rtype": "room", "rid": ROOM_RID}}]
         config = instance({button_id(1): {"where": where, "on_short_release": {"time_based_extended": {
@@ -75,9 +76,46 @@ class HueDimmerBehaviorTests(unittest.TestCase):
             "with_off": {"enabled": True}}}}})
 
         self.press(config, 1002)
+        self.press(config, 1002)
 
+        self.callScene.assert_called_once_with(SCENE_RID)
         self.group.setV1Action.assert_called_once_with({"on": False})
-        self.callScene.assert_not_called()
+
+    def test_with_off_recalls_the_scene_of_a_different_button_when_on(self):
+        self.group.update_state.return_value = {"any_on": True}
+        where = [{"group": {"rtype": "room", "rid": ROOM_RID}}]
+
+        def single(rid):
+            return {"where": where, "on_short_release": {"recall_single_extended": {
+                "with_off": {"enabled": True},
+                "actions": [{"action": {"recall": {"rtype": "scene", "rid": rid}}}]}}}
+        config = instance({button_id(2): single("scene-2"), button_id(3): single("scene-3")})
+
+        self.press(config, 2002)
+        self.press(config, 3002)
+        self.press(config, 2002)
+
+        self.assertEqual([c.args[0] for c in self.callScene.call_args_list], ["scene-2", "scene-3", "scene-2"])
+        self.group.setV1Action.assert_not_called()
+
+    def test_tap_dial_switches_scenes_and_turns_off_on_a_repeated_press(self):
+        # RDM002 per-button format. The dial first sends on_initial_press, then on_short_release.
+        self.group.update_state.return_value = {"any_on": True}
+        where = [{"group": {"rtype": "room", "rid": ROOM_RID}}]
+
+        def single(rid):
+            return {"where": where, "on_short_release": {"recall_single_extended": {
+                "with_off": {"enabled": True},
+                "actions": [{"action": {"recall": {"rtype": "scene", "rid": rid}}}]}}}
+        config = SimpleNamespace(enabled=True, configuration={
+            "device": {"rtype": "device", "rid": DEVICE_ID},
+            "button1": single("scene-1"), "button2": single("scene-2"), "button3": single("scene-3")})
+
+        for buttonevent in (2000, 2002, 3000, 3002, 3000, 3002):
+            self.press(config, buttonevent)
+
+        self.assertEqual([c.args[0] for c in self.callScene.call_args_list], ["scene-2", "scene-3"])
+        self.group.setV1Action.assert_called_once_with({"on": False})
 
     def test_dim_up_uses_the_buttons_own_where(self):
         where = [{"group": {"rtype": "room", "rid": ROOM_RID}}]
