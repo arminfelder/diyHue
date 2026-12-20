@@ -107,6 +107,10 @@ SIMPLE_GROUP_ACTIONS = {
 # group id_v2 -> True when the next dim_alternate step dims up.
 _dim_alternate_up = {}
 
+# (switch device rid, instance) -> button key of the last press that ran an action.
+# with_off turns the room off only when the same button is pressed again.
+_last_press = {}
+
 # buttonevent % 1000 -> action key, per configuration format.
 NEW_FORMAT_BUTTON_ACTIONS = {
     0: "on_initial_press",
@@ -181,8 +185,21 @@ def _turnOffIfOn(groups):
     return turned_off
 
 
-def _recallSingleExtended(cfg, groups):
-    if cfg.get("with_off", {}).get("enabled", False) and _turnOffIfOn(groups):
+def _isRepeatPress(instance, button_key):
+    """Record this press. Return True when the previous press on the same switch was this button."""
+    # Each instance has its own memory. Two instances on one switch must not see each other's presses.
+    key = (instance.configuration.get("device", {}).get("rid"), id(instance))
+    previous = _last_press.get(key)
+    _last_press[key] = button_key
+    return previous == button_key
+
+
+def _withOff(cfg, repeat):
+    return repeat and cfg.get("with_off", {}).get("enabled", False)
+
+
+def _recallSingleExtended(cfg, groups, repeat):
+    if _withOff(cfg, repeat) and _turnOffIfOn(groups):
         return
     _recallScenes(cfg.get("actions", []), groups)
 
@@ -261,20 +278,20 @@ def _matchingInstances(device):
     return [i for i in instances if i.enabled == True and _referencesDevice(i, device_ids)]
 
 
-def _newFormatTimeBased(cfg, group):
+def _newFormatTimeBased(cfg, group, repeat):
     any_on = group.update_state()["any_on"]
-    if any_on and cfg.get("with_off", {}).get("enabled", False):
+    if any_on and _withOff(cfg, repeat):
         group.setV1Action({"on": False})
         return
     allTimes = _buttonTimeSlots(cfg.get("slots", []))
     _recallScenes(findTriggerTime(allTimes), [group])
 
 
-def _newFormatAction(action_cfg, group):
+def _newFormatAction(action_cfg, group, repeat):
     if "time_based_extended" in action_cfg:
-        _newFormatTimeBased(action_cfg["time_based_extended"], group)
+        _newFormatTimeBased(action_cfg["time_based_extended"], group, repeat)
     elif "recall_single_extended" in action_cfg:
-        _recallSingleExtended(action_cfg["recall_single_extended"], [group])
+        _recallSingleExtended(action_cfg["recall_single_extended"], [group], repeat)
     elif "scene_cycle_extended" in action_cfg:
         slots = action_cfg["scene_cycle_extended"].get("slots", [])
         if slots:
@@ -296,9 +313,10 @@ def _newFormatButton(device, instance):
     if buttonAction is None or buttonAction not in button_cfg:
         return
     action_cfg = button_cfg[buttonAction]
+    repeat = _isRepeatPress(instance, button_key)
     for group in _whereGroups(button_cfg.get("where", [])):
         if group is not None:
-            _newFormatAction(action_cfg, group)
+            _newFormatAction(action_cfg, group, repeat)
 
 
 def _oldFormatTimeBased(slots, groups, turn_off):
@@ -330,15 +348,15 @@ def _oldFormatButton(device, instance):
     if buttonAction not in button_cfg:
         return False
     action_cfg = button_cfg[buttonAction]
+    repeat = _isRepeatPress(instance, button)
     # The Hue app stores "where" on each button. Older configurations have it once at the top level.
     where = button_cfg.get("where", instance.configuration.get("where", []))
     groups = [group for group in _whereGroups(where) if group is not None]
     if "time_based" in action_cfg:
-        return _oldFormatTimeBased(action_cfg["time_based"], groups, True)
+        return _oldFormatTimeBased(action_cfg["time_based"], groups, repeat)
     if "time_based_extended" in action_cfg:
         cfg = action_cfg["time_based_extended"]
-        turn_off = cfg.get("with_off", {}).get("enabled", False)
-        return _oldFormatTimeBased(cfg.get("slots", []), groups, turn_off)
+        return _oldFormatTimeBased(cfg.get("slots", []), groups, _withOff(cfg, repeat))
     if "scene_cycle" in action_cfg:
         callScene(random.choice(action_cfg["scene_cycle"])[0]["action"]["recall"]["rid"])
     elif "scene_cycle_extended" in action_cfg:
@@ -346,7 +364,7 @@ def _oldFormatButton(device, instance):
         if slots:
             callScene(random.choice(slots)[0]["action"]["recall"]["rid"])
     elif "recall_single_extended" in action_cfg:
-        _recallSingleExtended(action_cfg["recall_single_extended"], groups)
+        _recallSingleExtended(action_cfg["recall_single_extended"], groups, repeat)
     elif "action" in action_cfg:
         for group in groups:
             _applySimpleAction(group, action_cfg["action"])

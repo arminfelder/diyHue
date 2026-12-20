@@ -16,13 +16,14 @@ def _time_based(action):
     }}
 
 
-def _run(action_cfg, any_on=False, buttonevent=1002):
+def _run(action_cfg, any_on=False, buttonevent=1002, presses=1):
     bi_mod, sensor, group = TestCheckBehaviorInstancesSwitch()._setup(buttonevent, action_cfg, any_on)
     scenes = []
     bi_mod.callScene = lambda sid: scenes.append(sid)
     with patch("functions.behavior_instance.datetime") as mock_dt:
         mock_dt.now.return_value = datetime(2026, 1, 1, 10, 0, 0)
-        bi_mod.checkBehaviorInstances(sensor)
+        for _ in range(presses):
+            bi_mod.checkBehaviorInstances(sensor)
     return bi_mod, sensor, group, scenes
 
 
@@ -85,11 +86,17 @@ class TestRecallSingleExtendedWithOff:
             "with_off": {"enabled": with_off},
         }}
 
-    def test_with_off_turns_off_when_on(self):
+    def test_with_off_recalls_on_the_first_press_when_on(self):
         rid = str(uuid.uuid4())
         _, _, group, scenes = _run(self._cfg(rid, True), any_on=True)
+        assert scenes == [rid]
+        group.setV1Action.assert_not_called()
+
+    def test_with_off_turns_off_when_the_same_button_is_pressed_again(self):
+        rid = str(uuid.uuid4())
+        _, _, group, scenes = _run(self._cfg(rid, True), any_on=True, presses=2)
+        assert scenes == [rid]
         group.setV1Action.assert_called_once_with({"on": False})
-        assert scenes == []
 
     def test_with_off_recalls_when_off(self):
         rid = str(uuid.uuid4())
