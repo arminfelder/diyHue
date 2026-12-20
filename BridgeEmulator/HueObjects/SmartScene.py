@@ -9,6 +9,8 @@ logging = logManager.logger.get_logger(__name__)
 class SmartScene():
 
     DEFAULT_SPEED = 60000#ms
+    # Hue default transition, see docs/real-bridge-research.md.
+    ACTIVATE_DURATION = 400#ms
 
     def __init__(self, data):
         self.name = data["name"]
@@ -54,9 +56,9 @@ class SmartScene():
                 if datetime.now().strftime("%A").lower() in self.recurrence:
                     from flaskUI.v2restapi import getObject
                     target_object = getObject(self.timeslots[self.active_timeslot]["target"]["rtype"], self.timeslots[self.active_timeslot]["target"]["rid"])
-                    # transition_duration applies only to timeslot changes.
-                    # Activation recalls the scene with the default transition.
-                    target_object.activate({"recall": {"action": "active"}})
+                    # The Hue app stores the timeslot scenes with a fade equal to transition_duration.
+                    # Activation must override that fade with the Hue default.
+                    target_object.activate({"recall": {"action": "active", "duration": self.ACTIVATE_DURATION}})
                 return
             if data["recall"]["action"] == "deactivate":
                 from functions.scripts import findGroup

@@ -75,8 +75,30 @@ class SmartSceneTests(unittest.TestCase):
         with patch.object(v2restapi, "getObject", return_value=target):
             smart_scene.activate({"recall": {"action": "activate"}})
 
-        target.activate.assert_called_once_with({"recall": {"action": "active"}})
+        target.activate.assert_called_once_with({"recall": {"action": "active", "duration": 400}})
         self.assertEqual(smart_scene.state, "active")
+
+    def test_activation_duration_overrides_the_slow_fade_stored_in_the_scene(self):
+        # The Hue app stores each timeslot scene with dynamics.duration = transition_duration.
+        from HueObjects.Scene import Scene
+
+        class FakeLight:
+            protocol = "dummy"
+            name = "bulb"
+
+            def __init__(self):
+                self.state = {}
+                self.dynamics = {"status": "none"}
+                self.updateLightState = Mock()
+                self.setV1State = Mock()
+
+        light = FakeLight()
+        scene = Scene({"name": "Bright", "id_v1": "1", "owner": None})
+        scene.lightstates[light] = {"on": True, "bri": 254, "ct": 346, "transitiontime": 600}
+
+        scene.activate({"recall": {"action": "active", "duration": 400}})
+
+        light.setV1State.assert_called_once_with({"on": True, "bri": 254, "ct": 346, "transitiontime": 4})
 
     def test_activate_emits_an_active_state_event(self):
         import HueObjects
